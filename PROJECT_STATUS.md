@@ -1,6 +1,6 @@
 # PROJECT_STATUS — video_downloader 仿 Video Download Helper 的 Chrome 外掛
 
-更新：2026-12-13
+更新：2026-12-14
 
 ## 目前目標
 仿「Video Download Helper」：偵測當頁媒體、暗色面板一鍵下載。**重點：YouTube 要能下出「完整檔」而非 133KB 碎片。**
@@ -27,28 +27,32 @@
 - ✅ 抓取真實 YouTube watch 頁（dQw4w9WgXcQ），`readYtPlayerResponse` 邏輯正確解析出 title、formats(1)+adaptive(26)、progressive itag18 含 signatureCipher。
 - ✅ 取得 player.js（`/s/player/.../base.js`，~3MB）；**確認 ytdl-core markers 已失效**（`decipher marker present: false`）。
 - ✅ S-ABR endpoint：無 Referer=403；加 `Referer` 回 200 + 96-byte Umpire manifest（解出巢狀 base64→protobuf，內含 videoId+40-byte token）。
-- ⚠️ **未能在本環境完整下出可播放檔**：此環境無 Chrome、拿不到「頁面實際发出的 format chunk 簽名網址」來驗證 `range=0-999999999` 回放。此步**需 Edison 在 Chrome 實測 30 秒確認**（見下）。
+- ⚠️ **未能在本環境完整下出可播放檔**：此環境無 Chrome、拿不到「頁面實際发出的 format chunk 簽名網址」來驗證 `range=0-999999999` 回放。此步**需 Keison-5741 在 Chrome 實測 30 秒確認**（見下）。
 
-## 已完成內容（專案 `/data/projects/video_downloader/`）
-- `manifest.json`：MV3，`downloads/storage/activeTab/tabs/scripting` + `<all_urls>`；content scripts：`mse-inject.js`(document_start) + `content.js`(document_idle)，皆 `all_frames`。
-- `background.js`(SW)：`vdl:download-url`(chrome.downloads, 清洗檔名/saveAs/uniquify)、`vdl:fetch-url`(代抓回 base64, 繞 CORS)、`vdl:get/set-state`；`action.onClicked` toggle（含 script 補注入）。**已移除**失效的 `registerContentScripts`→`mse-hook.js` 註冊（該檔不存在，靜默失敗）。
+## 已完成內容（專案 `/data/projects/video_downloader/`，GitHub：`Keison-5741/video_downloader`）
+- `manifest.json`：MV3，`downloads/storage/activeTab/tabs/scripting` + `<all_urls>`；content scripts：`main-hook.js`(MAIN world, document_start) + `content.js`(document_idle)，皆 `all_frames`；並宣告 `web_accessible_resources: ["main-hook.js"]` 讓 `mse-inject.js` 注入在嚴格 CSP 下也能載入。
+- `background.js`(SW)：`vdl:download-url`(chrome.downloads, 清洗檔名/saveAs/uniquify)、`vdl:fetch-url`(代抓回 base64, 繞 CORS)、`vdl:get/set-state`、`vdl:ensure-mse`(重註冊 MAIN-world hook)；`action.onClicked` toggle（含 script 補注入）；`onInstalled`/`onStartup` 呼叫 `ensureMainHook()`。**已移除**失效的 `registerContentScripts`→`mse-hook.js` 註冊（該檔不存在，靜默失敗）。
 - `content.js`：
   - 偵測：`<video>/<audio>` + `performance` 資源 + MutationObserver + 4s 輪詢；分類 blob/hls/mp4/webm/dash/ogg/m4s/ts。
-  - **YouTube 網路攔截**：`isYouTubeWatchPage` / `readYtPlayerResponse` / `refreshYtMeta` / `addYtStreamUrl` / `ytStreamDownloadUrl`；`init` 監聽 `vdl:net-url`。
-  - 下載分流：直連(mp4/webm/ogg)→chrome.downloads；HLS→抓 m3u8/AES-128 解密/併段→Blob；blob(MSE)→best-effort fMP4（僅緩衝窗口，toast 已明確告知非完整）。
+  - **YouTube 網路攔截**：`isYouTubeWatchPage` / `readYtPlayerResponse` / `refreshYtMeta` / `addYtStreamUrl` / `ytStreamDownloadUrl`；`init` 監聽 `vdl:net-url`（YouTube 走 `addYtStreamUrl`，其餘交 `addCapturedUrl`）。
+  - **整片下載（不管緩衝）**：`addCapturedUrl()` 將攔截到的 `.m3u8` 建 HLS 項目、直連 mp4/webm/ogg 建 FULL 項目、`.ts`/`.m4s` 同目錄自動成群（`segGroup`）；`downloadSegmentsFull()` 由起始編號以模板遞增補抓至片尾（連續 3 次失敗停止），HLS 以完整播放清單下載。
+  - 下載分流：直連(mp4/webm/ogg)→chrome.downloads；HLS→抓 m3u8/AES-128 解密/併段→Blob（片段依 index 排序後再拼接，避免並發亂序）；blob(MSE)→best-effort fMP4（僅緩衝窗口，toast 已明確告知非完整；hook 無回應時自動以 `vdl:ensure-mse` 重試一次）。
   - **排版修正**：媒體卡改為「縮圖+標題」在上、「Download 列」置底整列（`.vdl-media-bar`）；移除多餘 select；解析度/流別以 badge 顯示（`.vdl-badge2/3`）；Rename 移入選單。
-  - Shadow DOM 暗色 UI、CSS 內嵌(`VdlCSS`)、可拖曳、Toast、設定 modal。
-- `mse-inject.js`(isolated, document_start)：注入 MAIN_HOOK（main world）→ patch `SourceBuffer.appendBuffer`(MSE 累積) ＋ **新增 fetch/XHR hook 攔截 videoplayback**（`__VDL_NET_HOOKED__`，只收帶 `range=` 的）。
+  - Shadow DOM 暗色 UI、CSS 內嵌(`VdlCSS`)、可拖曳、Toast、設定 modal。**右下角懸浮鈕（`.vdl-handle` FAB）已移除**，面板改由工具列圖示開啟。
+- `main-hook.js`(MAIN world)：hook `window.fetch` + `XMLHttpRequest.open` 攔截 `videoplayback`（只收帶 `range=`）與一般 `.m3u8/.mpd/.ts/.m4s/.mp4/.webm/.mov` 請求；hook `SourceBuffer.appendBuffer` 累積 MSE 並回應 `vdl:mse-get`/`vdl:mse-ping`。
+- `mse-inject.js`(isolated, document_start)：注入 `main-hook.js` 至 MAIN world（fallback，與 manifest 宣告之 MAIN script 互補，共用 `__VDL_MAIN_HOOK__` guard）。
 - `icons/`：16/32/48/128。
+- `README.md`：繁體中文 / English 雙語版（功能、限制、安裝、使用、架構）。
 
 ## 已知限制
 - **YouTube 完整下載需「先播放幾秒」**（讓 player 發出 chunk 請求，攔截到簽名網址後才出現可下 item）；開面板即下載可能還沒抓到。
 - 若頁面 player 在 document_start 前就存了 `fetch` 引用（極罕見），可能漏抓 → 目前未見。
 - 多畫質：抓到幾個 chunk base 就出幾個 item（Video/Audio 分類）；adaptive 音影分兩檔（未做 mux）。
+- 純 MSE 無播放清單、且 segment 檔名非數字編號（如隨機 UUID）時，無法推測未請求片段 — 此時請改用 HLS 清單項目下載整片。
 - S-ABR control endpoint 若被誤當流（無 range 已過濾）→ 低風險；仍無「下載完成體積過小」自動警報（可後補 `chrome.downloads.onChanged` 體積檢查）。
 - DASH `.mpd`、SAMPLE-AES 仍不支援；`SubtleCrypto` 需 secure context。
 
-## 待 Edison 實測（回傳結果）
+## 待 Keison-5741 實測（回傳結果）
 1. chrome://extensions → Reload 本外掛 → YouTube 影片頁 **F5**。
 2. 點 extension icon 開面板，**播放影片 5~10 秒**。
 3. 應出現標 `VID`(Video) / `AUD`(Audio) 的 item；點 `VID` 的 Download。
