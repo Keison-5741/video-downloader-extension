@@ -45,6 +45,12 @@ async function fetchAsBase64(url) {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg.type !== "string") return false;
 
+  if (msg.type === "vdl:ensure-mse") {
+    ensureMainHook();
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (msg.type === "vdl:get-state") {
     getState((s) => sendResponse({ ok: true, state: s }));
     return true;

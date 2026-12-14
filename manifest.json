@@ -26,15 +26,22 @@
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
-      "js": ["mse-inject.js"],
+      "js": ["main-hook.js"],
       "run_at": "document_start",
-      "all_frames": true
+      "all_frames": true,
+      "world": "MAIN"
     },
     {
       "matches": ["<all_urls>"],
       "js": ["content.js"],
       "run_at": "document_idle",
       "all_frames": true
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["main-hook.js"],
+      "matches": ["<all_urls>"]
     }
   ]
 }

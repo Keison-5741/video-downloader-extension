@@ -72,8 +72,6 @@
 .vdl-toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%) translateY(20px); background: #2a2a30; color: #fff; border: 1px solid #3a3a42; padding: 10px 16px; border-radius: 10px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity 0.2s, transform 0.2s; z-index: 2147483648; max-width: 80vw; }
 .vdl-toast.on { opacity: 1; transform: translateX(-50%) translateY(0); }
 .vdl-toast.err { border-color: #b23b4b; }
-.vdl-handle { position: fixed; right: 20px; bottom: 20px; width: 48px; height: 48px; border-radius: 50%; background: #2f6df6; color: #fff; border: none; box-shadow: 0 8px 24px rgba(47,109,246,0.5); cursor: pointer; z-index: 2147483646; display: flex; align-items: center; justify-content: center; font-size: 20px; }
-.vdl-handle:hover { background: #3b78ff; }
 `;
 
   let items = [];
@@ -469,13 +467,19 @@
 
     const segs = playlist.segments;
     const n = segs.length;
+    const segParts = new Array(n);
+    let doneCount = 0;
     await mapPool(segs, 4, async (seg, i) => {
       let bytes = await fetchBytes(seg.uri);
       const k = await getKey(seg);
       if (k) bytes = await aesDecrypt(bytes, k.key, k.iv);
-      parts.push(bytes);
-      onProgress(i + 1, n);
+      segParts[i] = bytes;
+      onProgress(++doneCount, n);
     });
+    for (let i = 0; i < n; i++) {
+      if (!segParts[i]) throw new Error("segment " + (i + 1) + " / " + n + " 下載失敗");
+      parts.push(segParts[i]);
+    }
 
     const blob = new Blob(parts, { type: mime });
     return { blob, ext, mime };
@@ -549,14 +553,21 @@
   }
 
   async function downloadMse(item) {
-    const res = await requestMse();
+    let res = await requestMse();
+    let stats = res && res.stats ? res.stats : null;
+    if (!stats) {
+      // hook 可能是外掛更新後才註冊：請 background 重註冊並重試一次，再提示。
+      await sendBg({ type: "vdl:ensure-mse" });
+      await new Promise((r) => setTimeout(r, 300));
+      res = await requestMse();
+      stats = res && res.stats ? res.stats : null;
+    }
     const buffers = res && res.buffers ? res.buffers : [];
-    const stats = res && res.stats ? res.stats : null;
     const tracks = buffers.filter((b) => b && b.byteLength > 0);
     if (!tracks.length) {
       const msg = stats
-        ? "MSE 未抓到：hooked=" + stats.hooked + " buffers=" + stats.buffers + " bytes=" + stats.totalBytes + " appends=" + stats.appends
-        : "MSE 未抓到：main-world hook 無回應（腳本未注入或跨世界訊息失敗）";
+        ? "MSE 未抓到：hooked=" + stats.hooked + " buffers=" + stats.buffers + " bytes=" + stats.totalBytes + " appends=" + stats.appends + "（請先播放幾秒再下載）"
+        : "MSE 未抓到：hook 未回應。請到 chrome://extensions Reload 外掛後按 F5 重新整理本頁，再播放幾秒後下載。";
       toast(msg, true);
       return;
     }
@@ -634,13 +645,6 @@
     const rootEl = document.createElement("div");
     rootEl.className = "vdl-root";
     shadow.appendChild(rootEl);
-
-    const handle = document.createElement("button");
-    handle.className = "vdl-handle";
-    handle.title = "Video Downloader";
-    handle.innerHTML = "&#8595;";
-    shadow.appendChild(handle);
-    handle.addEventListener("click", () => togglePanel(true));
 
     const backdrop = document.createElement("div");
     backdrop.className = "vdl-modal-backdrop";
@@ -906,9 +910,7 @@
     ensureUi();
     open = force == null ? !open : force;
     const panel = shadow.querySelector(".vdl-root");
-    const handle = shadow.querySelector(".vdl-handle");
     if (panel) panel.classList.toggle("open", open);
-    if (handle) handle.style.display = open ? "none" : "flex";
     if (open) {
       rescan();
       startPoll();
