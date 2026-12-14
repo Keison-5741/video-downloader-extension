@@ -1133,14 +1133,47 @@
     }
     const ext = item.ext || extFor(k);
     if (item.ytStream) {
-      // Google video CDN rejects chrome.downloads (no Referer), so fetch
-      // with the page as Referer via the background proxy, then save the
-      // blob locally.
+      // Google video CDN rejects a direct chrome.downloads call (no
+      // Referer), so fetch with the page as Referer via the background
+      // proxy, then hand the bytes to the background as a data URL via
+      // chrome.downloads. This avoids the macOS save dialog that
+      // <a download> triggers, and matches the other download paths.
+      if (item._btn) item._btn.disabled = true;
+      item._downloading = true;
+      const ac = new AbortController();
+      item._abort = ac;
+      activeAbort = ac;
+      setProgress(item, 0, "下載中 0%");
       fetchBytes(ytStreamDownloadUrl(item.url)).then((b) => {
+        throwIfAborted(ac.signal);
+        if (!b || !b.length) throw new Error("空回應（可能已過期，重新播放幾秒再試）");
         diag("yt-stream-downloaded", { bytes: b.length, ext, file: buildFilename(item, ext) });
-        saveBlob(new Blob([b], { type: "video/" + (ext === "ogg" ? "ogg" : "mp4") }), buildFilename(item, ext));
-        toast("已下載 " + buildFilename(item, ext) + "（" + (b.length / 1048576).toFixed(1) + " MB）");
-      }).catch((e) => { diag("yt-stream-failed", { error: e.message }); toast("下載失敗: " + e.message, true); });
+        setProgress(item, 100, "下載中 100%");
+        // base64 data URL (small enough for a single message; large files
+        // still go through this path — chrome.downloads handles the rest).
+        let bin = "";
+        const CH = 8192;
+        for (let i = 0; i < b.length; i += CH) bin += String.fromCharCode.apply(null, b.subarray(i, i + CH));
+        const dataUrl = "data:video/" + (ext === "ogg" ? "ogg" : ext === "m4a" ? "mp4" : "mp4") + ";base64," + btoa(bin);
+        return sendBg({
+          type: "vdl:download-url",
+          url: dataUrl,
+          filename: settings.filenameStyle === "url" ? undefined : baseName(item),
+          ext,
+          saveAs: settings.saveAs
+        });
+      }).then((r) => {
+        diag("yt-stream-bg-result", { ok: r && r.ok, id: r && r.id, error: r && r.error });
+        if (r && r.ok) toast("已開始下載 " + buildFilename(item, ext) + "（背景下載中）");
+        else toast("下載失敗: " + ((r && r.error) || "未知錯誤"), true);
+      }).catch((e) => {
+        diag("yt-stream-failed", { error: e.message });
+        toast(e.name === "AbortError" ? "已取消下載" : "下載失敗: " + e.message, e.name !== "AbortError");
+      }).finally(() => {
+        clearProgress(item);
+        item._abort = null;
+        if (activeAbort === ac) activeAbort = null;
+      });
       return;
     }
     sendBg({
@@ -1350,10 +1383,18 @@
       qual.value = it.quality || "auto";
       qual.addEventListener("change", () => { it.quality = qual.value; });
     }
-    it._btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      maybeLoadVariants(it).then(() => startDownload(it));
-    });
+    if (it._btn) {
+      // render() rebuilds innerHTML on every call; drop listeners from a
+      // previous card instance so one click doesn't fire multiple times.
+      const old = it._btn._dlHandler;
+      if (old) it._btn.removeEventListener("click", old);
+      const handler = (e) => {
+        e.stopPropagation();
+        maybeLoadVariants(it).then(() => startDownload(it));
+      };
+      it._btn._dlHandler = handler;
+      it._btn.addEventListener("click", handler);
+    }
     if (chev) {
       chev.addEventListener("click", (e) => {
         e.stopPropagation();
