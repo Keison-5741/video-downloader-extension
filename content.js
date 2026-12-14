@@ -914,37 +914,39 @@
     });
   }
 
-  async function collectFullMse(item, signal) {
+  async function collectFullMse(item, signal, onProgress) {
     const v = (item && item.el) || document.querySelector("video");
     if (!v || !isFinite(v.duration) || !(v.duration > 0)) return requestMse(1200);
-    // Force the player to append every segment once: play through the whole
-    // timeline from 0 to the end. The accumulator dedupes repeats, so the
-    // collected fMP4 tracks cover the full video.
-    try { v.currentTime = 0; } catch (e) {}
-    try { const p = v.play(); if (p && p.then) { p.catch(() => {}); } } catch (e) {}
-    const maxWaitMs = Math.max(60 * 1000, v.duration * 1500);
-    const start = Date.now();
-    let done = false;
-    const ended = () => { done = true; };
-    v.addEventListener("ended", ended, { once: true });
-    try {
-      while (!done && Date.now() - start < maxWaitMs) {
-        throwIfAborted(signal);
-        if (v.currentTime >= v.duration - 0.1) done = true;
-        await new Promise((r) => setTimeout(r, 500));
-      }
-    } finally {
-      v.removeEventListener("ended", ended);
+    const duration = v.duration;
+    const wasPaused = v.paused;
+    const STEP = 5;
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    diag("mse-collect-start", { duration: Math.round(duration), el: !!v, paused: wasPaused });
+    try { v.playbackRate = 1; } catch (e) {}
+    for (let target = 0; target < duration; target += STEP) {
+      throwIfAborted(signal);
+      const pct = Math.min(99, Math.floor((target / duration) * 100));
+      if (onProgress) onProgress(pct, target);
+      try { v.currentTime = target; } catch (e) {}
+      try { const p = v.play(); if (p && p.then) p.catch(() => {}); } catch (e) {}
+      // Give the player time to fetch+append the segment at this position.
+      await wait(900);
+      throwIfAborted(signal);
+      if (target % 30 === 0) diag("mse-collect-step", { at: target, pct, paused: v.paused, cur: Math.round(v.currentTime) });
     }
+    if (onProgress) onProgress(99, duration);
+    try { if (wasPaused) v.pause(); else { const p = v.play(); if (p && p.then) p.catch(() => {}); } } catch (e) {}
+    await wait(400);
     const res = await requestMse(1500);
     if (res && res.stats) { try { res.stats.bufferedEnd = v.currentTime; } catch (e) {} }
+    diag("mse-collect-done", { bufferedEnd: res && res.stats ? res.stats.bufferedEnd : null, totalBytes: res && res.stats ? res.stats.totalBytes : null });
     return res;
   }
 
-  async function downloadMse(item, signal) {
+  async function downloadMse(item, signal, onProgress) {
     diag("mse-download-start", { kind: item.kind, title: item.title });
     throwIfAborted(signal);
-    let res = await collectFullMse(item, signal);
+    let res = await collectFullMse(item, signal, onProgress);
     throwIfAborted(signal);
     diag("mse-result", { stats: res && res.stats ? res.stats : null, buffers: res && res.buffers ? res.buffers.length : 0 });
     let stats = res && res.stats ? res.stats : null;
@@ -1100,6 +1102,17 @@
   }
 
   function startDownload(item) {
+    // Guard: only one download at a time. A second MSE collection would
+    // fight the first over seek/play, and a second stream fetch wastes the
+    // one-shot signed URL. Suggest cancel-first instead.
+    if (activeAbort) {
+      const owner = items.find((i) => i._abort === activeAbort);
+      if (owner && owner !== item) {
+        toast("已有下載進行中，請先按「✕ 取消」結束後再下載另一張卡。", true);
+        diag("download-blocked-busy", { owner: owner.kind || owner.tag, want: item.kind || item.tag });
+        return;
+      }
+    }
     // One-click whole file: if an HLS playlist was captured on this page,
     // downloading any card goes through the complete playlist first.
     if (item.kind !== "hls" && !item.ytStream) {
@@ -1149,8 +1162,10 @@
       item._abort = ac;
       activeAbort = ac;
       item._downloading = true;
-      setProgress(item, 0, "下載中 0%（已緩衝）");
-      downloadMse(item, ac.signal).then(() => {
+      setProgress(item, 0, "下載中 0%（收集 MSE）");
+      downloadMse(item, ac.signal, (pct, pos) => {
+        setProgress(item, pct, "下載中 " + pct + "%（收集 MSE " + Math.round(pos || 0) + "s）");
+      }).then(() => {
         setProgress(item, 100, "下載中 100%（已緩衝）");
       }).catch((e) => {
         diag("mse-failed", { error: e.message });
@@ -1247,7 +1262,9 @@
         const blobItem = items.find((i) => i.kind === "blob");
         if (blobItem) {
           diag("yt-stream-failed-fallback", { error: e.message, blob: true });
-          return downloadMse(blobItem, ac.signal);
+          return downloadMse(blobItem, ac.signal, (pct, pos) => {
+            setProgress(item, pct, "下載中 " + pct + "%（收集 MSE " + Math.round(pos || 0) + "s）");
+          });
         }
         diag("yt-stream-failed", { error: e.message });
         toast("下載失敗: " + e.message, true);
