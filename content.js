@@ -915,41 +915,15 @@
   }
 
   async function collectFullMse(item, signal, onProgress) {
-    const v = (item && item.el) || document.querySelector("video");
-    if (!v || !isFinite(v.duration) || !(v.duration > 0)) return requestMse(1200);
-    const duration = v.duration;
-    const wasPaused = v.paused;
-    const wasMuted = v.muted;
-    const wasVolume = v.volume;
-    const wasRate = v.playbackRate || 1;
-    const STEP = 5;
-    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-    diag("mse-collect-start", { duration: Math.round(duration), el: !!v, paused: wasPaused });
-    // Silent fast collection: mute so the user hears nothing, and run the
-    // media clock fast so the whole timeline sweeps quickly instead of
-    // playing through in real time.
-    try { v.muted = true; } catch (e) {}
-    try { v.playbackRate = 8; } catch (e) {}
-    for (let target = 0; target < duration; target += STEP) {
-      throwIfAborted(signal);
-      const pct = Math.min(99, Math.floor((target / duration) * 100));
-      if (onProgress) onProgress(pct, target);
-      try { v.currentTime = target; } catch (e) {}
-      try { const p = v.play(); if (p && p.then) p.catch(() => {}); } catch (e) {}
-      await wait(500);
-      throwIfAborted(signal);
-      if (target % 30 === 0) diag("mse-collect-step", { at: target, pct, paused: v.paused, cur: Math.round(v.currentTime) });
+    // No playback: just fetch whatever the page already buffered via MSE.
+    // Do not seek/play; the video clock is left untouched.
+    const res = await requestMse(1200);
+    if (res && res.stats) {
+      try {
+        const v = (item && item.el) || document.querySelector("video");
+        if (v) { try { res.stats.bufferedEnd = v.currentTime; } catch (e) {} }
+      } catch (e) {}
     }
-    if (onProgress) onProgress(99, duration);
-    try {
-      v.playbackRate = wasRate;
-      v.muted = wasMuted;
-      try { v.volume = wasVolume; } catch (e) {}
-      if (wasPaused) v.pause(); else { const p = v.play(); if (p && p.then) p.catch(() => {}); }
-    } catch (e) {}
-    await wait(400);
-    const res = await requestMse(1500);
-    if (res && res.stats) { try { res.stats.bufferedEnd = v.currentTime; } catch (e) {} }
     diag("mse-collect-done", { bufferedEnd: res && res.stats ? res.stats.bufferedEnd : null, totalBytes: res && res.stats ? res.stats.totalBytes : null });
     return res;
   }
@@ -1083,7 +1057,7 @@
     const tracks = buffers.filter((b) => b && b.byteLength > 0);
     if (!tracks.length) {
       const msg = stats
-        ? "MSE 未抓到：hooked=" + stats.hooked + " buffers=" + stats.buffers + " bytes=" + stats.totalBytes + " appends=" + stats.appends + "（請先播放幾秒再下載）"
+        ? "MSE 未抓到：hooked=" + stats.hooked + " buffers=" + stats.buffers + " bytes=" + stats.totalBytes + " appends=" + stats.appends + "（目前僅輸出已緩衝內容；完整檔需使用 VID/AUD 直連卡或先自然緩衝）"
         : "MSE 未抓到：hook 未回應。請到 chrome://extensions Reload 外掛後按 F5 重新整理本頁，再播放幾秒後下載。";
       toast(msg, true);
       return;
@@ -1295,7 +1269,7 @@
       item._abort = ac;
       activeAbort = ac;
       item._downloading = true;
-      setProgress(item, 0, "下載中 0%（收集 MSE）");
+      setProgress(item, 0, "下載中 0%（輸出緩衝內容）");
       downloadMse(item, ac.signal, (pct, pos) => {
         setProgress(item, pct, "下載中 " + pct + "%（收集 MSE " + Math.round(pos || 0) + "s）");
       }).then(() => {

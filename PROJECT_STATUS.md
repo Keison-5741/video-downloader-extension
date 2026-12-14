@@ -42,7 +42,7 @@
   - 偵測：`<video>/<audio>` + `performance` 資源 + MutationObserver + 4s 輪詢；分類 blob/hls/mp4/webm/dash/ogg/m4s/ts。
   - **YouTube 網路攔截**：`isYouTubeWatchPage` / `readYtPlayerResponse` / `refreshYtMeta` / `addYtStreamUrl` / `ytStreamDownloadUrl`；`init` 監聽 `vdl:net-url`（YouTube 走 `addYtStreamUrl`，其餘交 `addCapturedUrl`）。
   - **整片下載（不管緩衝）**：`addCapturedUrl()` 將攔截到的 `.m3u8` 建 HLS 項目、直連 mp4/webm/ogg 建 FULL 項目、`.ts`/`.m4s` 同目錄自動成群（`segGroup`）；`downloadSegmentsFull()` 由起始編號以模板遞增補抓至片尾（連續 3 次失敗停止），HLS 以完整播放清單下載。
-  - 下載分流：直連(mp4/webm/ogg)→chrome.downloads；HLS→抓 m3u8/AES-128 解密/併段→Blob（片段依 index 排序後再拼接，避免並發亂序）；blob(MSE)→**完整 MSE 收集**（content 端先驅動 `<video>` 從 0 播到結尾，讓 SourceBuffer 把整片片段都 `appendBuffer` 過一次，hook 以指紋去重後一次合併輸出；若無可播放 `<video>` 則退回只導出已緩衝視窗）；YouTube S-ABR 控制端點（`sabr=1`）不建卡、不下載，失敗時直接走這條完整 MSE 收集路徑。
+  - 下載分流：直連(mp4/webm/ogg)→chrome.downloads；HLS→抓 m3u8/AES-128 解密/併段→Blob（片段依 index 排序後再拼接，避免並發亂序）；blob(MSE)→**被動 MSE 導出**（不再驅動 `<video>` 播放；直接將 hook 已累積、去重後的 chunk 合併輸出，若無緩衝則提示改用 VID/AUD 直連卡）；YouTube S-ABR 控制端點（`sabr=1`）不建卡、不下載，失敗時改走被動 MSE 導出路徑。
   - **取消下載**：進度列右側「✕ 取消」按鈕（`AbortController`）；HLS 逐段寫入中 abort writer、段群組逐段補抓中 abort 迴圈、MSE/播放清單載入以 abort race 中斷；點取消（任何卡片）立即中止並還原進度/按鈕狀態，toast「已取消下載」；鏡像卡（如 MSE 卡轉走 HLS 整片）與實際下載卡的取消都能觸發同一個 controller（`activeAbort` 與反向查找）。
   - **排版修正**：媒體卡改為「縮圖+標題」在上、「Download 列」置底整列（`.vdl-media-bar`）；移除多餘 select；解析度/流別以 badge 顯示（`.vdl-badge2/3`）；Rename 移入選單。
   - Shadow DOM 暗色 UI、CSS 內嵌(`VdlCSS`)、可拖曳、Toast、設定 modal。**右下角懸浮鈕（`.vdl-handle` FAB）已移除**，面板改由工具列圖示開啟。
@@ -52,7 +52,7 @@
 - `README.md`：繁體中文 / English 雙語版（功能、限制、安裝、使用、架構）。
 
 ## 已知限制
-- **YouTube 完整下載需「先播放幾秒」**（讓 player 發出 chunk 請求，攔截到簽名網址後才出現可下 item）；但若只攔截到 `sabr=1` 控制端點（舊版主路無法用），擴充會改走「完整 MSE 收集」：把 `<video>` 從 0 連續播到結尾並合併全部唯一 chunk（收集期間頁面會出聲/播放）。開面板即下載可能還沒抓到。
+- **YouTube 完整下載需「先播放幾秒」**（讓 player 發出 chunk 請求，攔截到簽名網址後才出現可下 item）；但若只攔截到 `sabr=1` 控制端點（舊版主路無法用），擴充會改走「被動 MSE 導出」：不再驅動播放，只輸出頁面已緩衝的內容。開面板即下載可能還沒抓到。
 - 若頁面 player 在 document_start 前就存了 `fetch` 引用（極罕見），可能漏抓 → 目前未見。
 - 多畫質：抓到幾個 chunk base 就出幾個 item（Video/Audio 分類）；adaptive 音影分兩檔（未做 mux）。
 - 純 MSE 無播放清單時，請改用 MSE 項目下載：下載前會主動播放 `<video>` 到結尾，合併所有唯一 chunk（不再只依賴已緩衝視窗）。
@@ -114,7 +114,7 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
   - Detection: `<video>/<audio>` + `performance` resources + MutationObserver + 4s polling; classification blob/hls/mp4/webm/dash/ogg/m4s/ts.
   - **YouTube network interception**: `isYouTubeWatchPage` / `readYtPlayerResponse` / `refreshYtMeta` / `addYtStreamUrl` / `ytStreamDownloadUrl`; `init` listens for `vdl:net-url` (YouTube → `addYtStreamUrl`, everything else → `addCapturedUrl`).
   - **Full-file download (buffer-independent)**: `addCapturedUrl()` builds HLS items from captured `.m3u8`, FULL items from direct mp4/webm/ogg, and auto-groups `.ts`/`.m4s` by directory (`segGroup`); `downloadSegmentsFull()` fills from the first index by incrementing a template until the end (stops after 3 consecutive failures); HLS downloads via the complete playlist.
-  - Download routing: direct (mp4/webm/ogg)→chrome.downloads; HLS→fetch m3u8/AES-128 decrypt/merge segments→Blob (segments concatenated in index order to avoid concurrency races); blob(MSE)→**full MSE collection** (the content script drives the `<video>` from 0 to the end so SourceBuffers append every segment once, then the hook dedupes repeats and merges all unique chunks; if no playable `<video>` exists, it falls back to exporting the already-buffered window); YouTube S-ABR control endpoints (`sabr=1`) create no card and no download; on YT stream failure the code goes through this full MSE collection path.
+  - Download routing: direct (mp4/webm/ogg)→chrome.downloads; HLS→fetch m3u8/AES-128 decrypt/merge segments→Blob (segments concatenated in index order to avoid concurrency races); blob(MSE)→**passive MSE export** (the content script no longer drives the `<video>`; it simply merges whatever deduped chunks the hook has already accumulated, or shows a hint to use the VID/AUD direct cards); YouTube S-ABR control endpoints (`sabr=1`) create no card and no download; on YT stream failure the code goes through the passive MSE export path.
   - **Cancel download**: the "✕ 取消" button in the progress row (`AbortController`); aborts the writer mid-HLS-write, the segment-fill loop, and playlist/MSE loads via an abort race; any card's cancel aborts immediately and restores progress/button state; mirrored cards (e.g. an MSE card routed to HLS) share one controller via `activeAbort` and a reverse lookup.
   - **Layout fix**: media cards now show "thumbnail + title" on top and the Download row full-width at the bottom (`.vdl-media-bar`); redundant select removed; resolution/stream type shown as badges (`.vdl-badge2/3`); Rename moved into the menu.
   - Shadow-DOM dark UI, inline CSS (`VdlCSS`), draggable, Toast, settings modal. **The bottom-right floating button (`.vdl-handle` FAB) has been removed** — the panel now opens from the toolbar icon.
@@ -124,7 +124,7 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
 - `README.md`: bilingual Traditional Chinese / English (features, limitations, installation, usage, architecture).
 
 ## Known limitations
-- **Complete YouTube download requires "playing a few seconds" first** (let the player issue chunk requests; items appear only after a signed URL is captured) — but if only the `sabr=1` S-ABR control endpoint is captured (the old main path cannot use it), the extension falls back to "full MSE collection": it drives the `<video>` from 0 to the end and merges all unique chunks (note: the page will play during collection). Downloading immediately on panel open may not have caught one yet.
+- **Complete YouTube download requires "playing a few seconds" first** (let the player issue chunk requests; items appear only after a signed URL is captured) — but if only the `sabr=1` S-ABR control endpoint is captured (the old main path cannot use it), the extension falls back to passive MSE export: it no longer drives the `<video>`; it only outputs what the page has already buffered. Downloading immediately on panel open may not have caught one yet.
 - If the page player saved a `fetch` reference before document_start (rare), capture may be missed → not seen so far.
 - Multiple qualities: one item per captured chunk base (Video/Audio classification); adaptive audio/video are separate files (no mux yet).
 - Pure MSE without a playlist can still be downloaded fully: the extension plays the `<video>` to the end and merges all unique chunks.
