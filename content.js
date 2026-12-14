@@ -458,7 +458,7 @@
   }
 
   async function fetchUrl(url) {
-    const r = await sendBg({ type: "vdl:fetch-url", url });
+    const r = await sendBg({ type: "vdl:fetch-url", url, referer: location.href.split(/[?#]/)[0] });
     if (!r || !r.result) return { ok: false, error: r && r.error };
     return r.result;
   }
@@ -473,7 +473,7 @@
 
   function parseM3U8(text, baseUrl) {
     const lines = text.split(/\r?\n/);
-    const out = { isMaster: false, variants: [], segments: [], inits: [], key: null };
+    const out = { isMaster: false, variants: [], segments: [], inits: [], key: null, mediaSeq: 0 };
     for (let i = 0; i < lines.length; i++) {
       const line = (lines[i] || "").trim();
       if (!line) continue;
@@ -483,6 +483,8 @@
         const nxt = (lines[i + 1] || "").trim();
         const uri = nxt && !nxt.startsWith("#") ? nxt : "";
         out.variants.push({ attrs, uri: uri ? resolveUrl(baseUrl, uri) : null });
+      } else if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
+        out.mediaSeq = parseInt(line.slice("#EXT-X-MEDIA-SEQUENCE:".length), 10) || 0;
       } else if (line.startsWith("#EXT-X-KEY:")) {
         const attrs = parseAttrs(line.slice("#EXT-X-KEY:".length));
         if (attrs.METHOD && attrs.METHOD !== "NONE" && attrs.URI) {
@@ -548,6 +550,7 @@
 
   async function downloadHls(item, quality, onProgress) {
     const playlist = await loadHls(item, quality);
+    diag("hls-loaded", { url: redactUrl(item.url), isMaster: playlist.isMaster, segments: playlist.segments.length, mediaSeq: playlist.mediaSeq || 0, keyMethod: playlist.key ? playlist.key.method : null, hasIv: !!(playlist.key && playlist.key.iv) });
     if (!playlist.segments.length) throw new Error("no segments found");
     const first = playlist.segments[0].uri.split(/[?#]/)[0].toLowerCase();
     const isTs = first.endsWith(".ts");
@@ -729,7 +732,25 @@
     return { blob: new Blob(parts, { type: mime }), ext };
   }
 
+  function findHlsItem() {
+    // Prefer a media playlist; fall back to a master playlist.
+    const hlsItems = items.filter((i) => i.kind === "hls" && i.url);
+    if (!hlsItems.length) return null;
+    return hlsItems.find((i) => i.url.indexOf("mixed") !== -1) || hlsItems.find((i) => !/index\.m3u8(\?|#|$)/i.test(i.url)) || hlsItems[0];
+  }
+
   function startDownload(item) {
+    // One-click whole file: if an HLS playlist was captured on this page,
+    // downloading any card goes through the complete playlist first.
+    if (item.kind !== "hls" && !item.ytStream) {
+      const hls = findHlsItem();
+      if (hls) {
+        diag("download-via-hls", { from: item.kind, hlsUrl: redactUrl(hls.url) });
+        if (hls._btn) hls._btn.click();
+        else startDownload(hls);
+        return;
+      }
+    }
     const k = item.kind;
     diag("download-click", { kind: k, tag: item.tag || null, ytStream: !!item.ytStream, segGroup: !!item.segGroup, url: redactUrl(item.url || "") });
     if (item.segGroup) {

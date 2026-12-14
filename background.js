@@ -27,8 +27,10 @@ function sanitizeFilename(name, fallback) {
   return s || fallback || "video";
 }
 
-async function fetchAsBase64(url) {
-  const res = await fetch(url, { credentials: "include", cache: "no-store" });
+async function fetchAsBase64(url, referer) {
+  const headers = {};
+  if (referer) headers.Referer = referer;
+  const res = await fetch(url, { credentials: "include", cache: "no-store", headers });
   if (!res.ok) {
     return { ok: false, status: res.status, error: "HTTP " + res.status };
   }
@@ -126,7 +128,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "vdl:fetch-url") {
     (async () => {
       try {
-        const r = await fetchAsBase64(msg.url);
+        const r = await fetchAsBase64(msg.url, msg.referer);
         sendResponse({ ok: true, result: r });
       } catch (e) {
         sendResponse({ ok: true, result: { ok: false, error: String(e && e.message || e) } });
