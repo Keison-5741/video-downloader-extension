@@ -913,6 +913,33 @@
     });
   }
 
+  function seekVideoToEnd() {
+    const v = document.querySelector("video");
+    if (!v) return false;
+    try {
+      if (isFinite(v.duration) && v.duration > 0) v.currentTime = v.duration;
+      else v.currentTime = 1e7;
+    } catch (e) {}
+    return true;
+  }
+
+  async function waitForMseSeek(maxWaitMs) {
+    maxWaitMs = maxWaitMs || 10000;
+    const start = Date.now();
+    let last = -1;
+    let stable = 0;
+    while (Date.now() - start < maxWaitMs) {
+      try {
+        const res = await requestMse();
+        const total = (res && res.stats && res.stats.totalBytes) || 0;
+        if (total > last) { last = total; stable = 0; }
+        else { stable++; if (stable >= 2) break; }
+      } catch (e) {}
+      if (Date.now() - start >= maxWaitMs) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+
   async function downloadMse(item, signal) {
     diag("mse-download-start", { kind: item.kind, title: item.title });
     throwIfAborted(signal);
@@ -1210,7 +1237,7 @@
         diag("yt-stream-bg-result", { ok: r && r.ok, id: r && r.id, error: r && r.error });
         if (r && r.ok) toast("已開始下載 " + buildFilename(item, ext) + "（背景下載中）");
         else toast("下載失敗: " + ((r && r.error) || "未知錯誤"), true);
-      }).catch((e) => {
+      }).catch(async (e) => {
         if (e.name === "AbortError") {
           toast("已取消下載");
           return;
@@ -1218,6 +1245,8 @@
         const blobItem = items.find((i) => i.kind === "blob");
         if (blobItem) {
           diag("yt-stream-failed-fallback", { error: e.message, blob: true });
+          try { seekVideoToEnd(); } catch (_) {}
+          await waitForMseSeek();
           return downloadMse(blobItem, ac.signal);
         }
         diag("yt-stream-failed", { error: e.message });
