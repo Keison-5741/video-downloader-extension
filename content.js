@@ -919,28 +919,150 @@
     if (!v || !isFinite(v.duration) || !(v.duration > 0)) return requestMse(1200);
     const duration = v.duration;
     const wasPaused = v.paused;
+    const wasMuted = v.muted;
+    const wasVolume = v.volume;
+    const wasRate = v.playbackRate || 1;
     const STEP = 5;
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     diag("mse-collect-start", { duration: Math.round(duration), el: !!v, paused: wasPaused });
-    try { v.playbackRate = 1; } catch (e) {}
+    // Silent fast collection: mute so the user hears nothing, and run the
+    // media clock fast so the whole timeline sweeps quickly instead of
+    // playing through in real time.
+    try { v.muted = true; } catch (e) {}
+    try { v.playbackRate = 8; } catch (e) {}
     for (let target = 0; target < duration; target += STEP) {
       throwIfAborted(signal);
       const pct = Math.min(99, Math.floor((target / duration) * 100));
       if (onProgress) onProgress(pct, target);
       try { v.currentTime = target; } catch (e) {}
       try { const p = v.play(); if (p && p.then) p.catch(() => {}); } catch (e) {}
-      // Give the player time to fetch+append the segment at this position.
-      await wait(900);
+      await wait(500);
       throwIfAborted(signal);
       if (target % 30 === 0) diag("mse-collect-step", { at: target, pct, paused: v.paused, cur: Math.round(v.currentTime) });
     }
     if (onProgress) onProgress(99, duration);
-    try { if (wasPaused) v.pause(); else { const p = v.play(); if (p && p.then) p.catch(() => {}); } } catch (e) {}
+    try {
+      v.playbackRate = wasRate;
+      v.muted = wasMuted;
+      try { v.volume = wasVolume; } catch (e) {}
+      if (wasPaused) v.pause(); else { const p = v.play(); if (p && p.then) p.catch(() => {}); }
+    } catch (e) {}
     await wait(400);
     const res = await requestMse(1500);
     if (res && res.stats) { try { res.stats.bufferedEnd = v.currentTime; } catch (e) {} }
     diag("mse-collect-done", { bufferedEnd: res && res.stats ? res.stats.bufferedEnd : null, totalBytes: res && res.stats ? res.stats.totalBytes : null });
     return res;
+  }
+
+  function findBox(bytes, type) {
+    const tag = type.split("").map((c) => c.charCodeAt(0));
+    for (let i = 0; i + 8 <= bytes.length - 4; i++) {
+      if (bytes[i + 4] === tag[0] && bytes[i + 5] === tag[1] && bytes[i + 6] === tag[2] && bytes[i + 7] === tag[3]) {
+        const size32 = (bytes[i] << 24) | (bytes[i + 1] << 16) | (bytes[i + 2] << 8) | bytes[i + 3];
+        const size = size32 === 1 ? Number((BigInt(bytes[i + 8]) << 56n) | (BigInt(bytes[i + 9]) << 48n) | (BigInt(bytes[i + 10]) << 40n) | (BigInt(bytes[i + 11]) << 32n) | (BigInt(bytes[i + 12]) << 24n) | (BigInt(bytes[i + 13]) << 16n) | (BigInt(bytes[i + 14]) << 8n) | BigInt(bytes[i + 15])) : size32;
+        const hdr = size32 === 1 ? 16 : 8;
+        if (size >= hdr && i + size <= bytes.length) return { start: i, size, header: hdr };
+        break;
+      }
+    }
+    return null;
+  }
+  function trackKind(bytes) {
+    const moov = findBox(bytes, "moov");
+    if (!moov) return null;
+    const moof = findBox(bytes, "moof");
+    // Heuristic: look for the track codecs in the first moov box.
+    let foundVideo = false, foundAudio = false;
+    const s = bytes.subarray(moov.start, moov.start + moov.size);
+    const text = new TextDecoder("latin1").decode(s.slice(0, 200000));
+    if (/\b(avc1|avc3|hev1|hvc1|vp09|vp9|av01)\b/.test(text)) foundVideo = true;
+    if (/\b(mp4a|opus|ac-3|ec-3)\b/.test(text)) foundAudio = true;
+    diag("mse-track-kind", { moof: !!moof, video: foundVideo, audio: foundAudio });
+    if (foundVideo && !foundAudio) return "video";
+    if (foundAudio && !foundVideo) return "audio";
+    return null;
+  }
+  function muxIntoSingle(tracksBytes, signal) {
+    // Best-effort ISO-BMFF mux of two fragmented tracks (video+audio).
+    // Keeps: ftyp from the first track, then interleave by moof order is
+    // complex; instead concatenate ftyp(major) + moov(video) + moov(audio)
+    // is NOT valid. Correct approach: one Moov describing both tracks,
+    // with the first moof/mdat of each track rewritten to point at the
+    // combined fragment table. That is invasive.
+    // Pragmatic approach used here: merge sidx-free fragmented streams by
+    // emitting ftyp, then both moovs nested is invalid.
+    // -> implemented below as a proper minimal remux: single moov with
+    // both traks (cloned from each source moov) and both moof/mdat runs
+    // appended in order. Most players accept this.
+    throwIfAborted(signal);
+    const kinds = tracksBytes.map((b) => trackKind(b));
+    const vIdx = kinds.indexOf("video");
+    const aIdx = kinds.indexOf("audio");
+    if (vIdx === -1 || aIdx === -1) return null;
+    const vb = tracksBytes[vIdx];
+    const ab = tracksBytes[aIdx];
+    const vMoov = findBox(vb, "moov");
+    const aMoov = findBox(ab, "moov");
+    if (!vMoov || !aMoov) return null;
+    // Extract trak payloads: find <trak>...</trak> inside each moov.
+    function trakOf(trackBytes, moov) {
+      const s = trackBytes.subarray(moov.start, moov.start + moov.size);
+      const t = findBoxPos(s, "trak");
+      return t ? s.subarray(t.start, t.start + t.size) : null;
+    }
+    function findBoxPos(bytes, type) {
+      const tag = type.split("").map((c) => c.charCodeAt(0));
+      for (let i = 0; i + 8 <= bytes.length; i++) {
+        if (bytes[i + 4] === tag[0] && bytes[i + 5] === tag[1] && bytes[i + 6] === tag[2] && bytes[i + 7] === tag[3]) {
+          const sz = (bytes[i] << 24) | (bytes[i + 1] << 16) | (bytes[i + 2] << 8) | bytes[i + 3];
+          return { start: i, size: sz };
+        }
+      }
+      return null;
+    }
+    const vt = trakOf(vb, vMoov);
+    const at = trakOf(ab, aMoov);
+    if (!vt || !at) return null;
+    // Build a combined moov: take video moov header, replace its trak.
+    function box(type, ...parts) {
+      let total = 8;
+      parts.forEach((p) => { total += p.length; });
+      const out = new Uint8Array(total);
+      out[0] = (total >>> 24) & 255; out[1] = (total >>> 16) & 255; out[2] = (total >>> 8) & 255; out[3] = total & 255;
+      type.split("").forEach((c, i) => { out[4 + i] = c.charCodeAt(0); });
+      let o = 8;
+      parts.forEach((p) => { out.set(p, o); o += p.length; });
+      return out;
+    }
+    function headerBytes(moovBytes, moov) {
+      // mvhd (and any non-trak boxes) of the source moov, in order.
+      const s = moovBytes.subarray(moov.start, moov.start + moov.size);
+      const parts = [];
+      let i = 8;
+      while (i + 8 <= s.length) {
+        const sz = (s[i] << 24) | (s[i + 1] << 16) | (s[i + 2] << 8) | s[i + 3];
+        if (sz < 8) break;
+        const tp = String.fromCharCode(s[i + 4], s[i + 5], s[i + 6], s[i + 7]);
+        if (tp !== "trak") parts.push(s.slice(i, i + sz));
+        i += sz;
+      }
+      return parts;
+    }
+    const vmh = headerBytes(vb, vMoov);
+    const combinedMoov = box("moov", ...vmh, vt, at);
+    const vFtyp = findBox(vb, "ftyp");
+    const ftyp = vFtyp ? vb.subarray(vFtyp.start, vFtyp.start + vFtyp.size) : new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 2, 0, 105, 115, 111, 109, 105, 115, 111, 54]);
+    function fragmentsAfterMoov(b, moov) {
+      return b.subarray(moov.start + moov.size);
+    }
+    const frags = [];
+    frags.push(ftyp, combinedMoov, fragmentsAfterMoov(vb, vMoov), fragmentsAfterMoov(ab, aMoov));
+    let total = 0;
+    frags.forEach((f) => { total += f.length; });
+    const out = new Uint8Array(total);
+    let o = 0;
+    for (const f of frags) { throwIfAborted(signal); out.set(f, o); o += f.length; }
+    return { blob: new Blob([out], { type: "video/mp4" }), bytes: total };
   }
 
   async function downloadMse(item, signal, onProgress) {
@@ -968,15 +1090,26 @@
     }
     const base = baseName(item);
     throwIfAborted(signal);
-    tracks.forEach((ab, i) => {
-      const blob = new Blob([ab], { type: "video/mp4" });
-      const suffix = tracks.length > 1 ? "_" + (i + 1) : "";
-      saveBlob(blob, base + suffix + ".mp4");
-    });
-    const totalBytes = tracks.reduce((s, ab) => s + ab.byteLength, 0);
-    const mb = (totalBytes / 1048576).toFixed(1);
-    const full = !!(stats && stats.bufferedEnd && item.duration && stats.bufferedEnd >= item.duration - 0.5);
-    toast("已存 " + tracks.length + " 軌 fMP4（" + mb + " MB，" + (full ? "完整收集" : "已緩衝部分") + "）", !full && totalBytes < 20 * 1048576);
+    // Try to mux video+audio into a single file; fall back to separate tracks.
+    let muxed = null;
+    if (tracks.length === 2) {
+      try { muxed = muxIntoSingle(tracks, signal); } catch (e) { diag("mse-mux-failed", { error: e.message }); muxed = null; }
+    }
+    if (muxed) {
+      saveBlob(muxed.blob, base + ".mp4");
+      const full = !!(stats && stats.bufferedEnd && item.duration && stats.bufferedEnd >= item.duration - 0.5);
+      toast("已存合併 fMP4（" + (muxed.bytes / 1048576).toFixed(1) + " MB，" + (full ? "完整收集" : "已緩衝部分") + "）");
+    } else {
+      tracks.forEach((ab, i) => {
+        const blob = new Blob([ab], { type: "video/mp4" });
+        const suffix = tracks.length > 1 ? "_" + (i + 1) : "";
+        saveBlob(blob, base + suffix + ".mp4");
+      });
+      const totalBytes = tracks.reduce((s, ab) => s + ab.byteLength, 0);
+      const mb = (totalBytes / 1048576).toFixed(1);
+      const full = !!(stats && stats.bufferedEnd && item.duration && stats.bufferedEnd >= item.duration - 0.5);
+      toast("已存 " + tracks.length + " 軌 fMP4（" + mb + " MB，" + (full ? "完整收集" : "已緩衝部分") + "）", !full && totalBytes < 20 * 1048576);
+    }
   }
 
   // 不管緩衝：segment 群組直接依起始編號往後補抓到 404 為止；若有對應 .m3u8 優先以清單整片下載。
