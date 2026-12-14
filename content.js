@@ -1211,8 +1211,17 @@
         if (r && r.ok) toast("已開始下載 " + buildFilename(item, ext) + "（背景下載中）");
         else toast("下載失敗: " + ((r && r.error) || "未知錯誤"), true);
       }).catch((e) => {
+        if (e.name === "AbortError") {
+          toast("已取消下載");
+          return;
+        }
+        const blobItem = items.find((i) => i.kind === "blob");
+        if (blobItem) {
+          diag("yt-stream-failed-fallback", { error: e.message, blob: true });
+          return downloadMse(blobItem, ac.signal);
+        }
         diag("yt-stream-failed", { error: e.message });
-        toast(e.name === "AbortError" ? "已取消下載" : "下載失敗: " + e.message, e.name !== "AbortError");
+        toast("下載失敗: " + e.message, true);
       }).finally(() => {
         clearProgress(item);
         item._abort = null;
