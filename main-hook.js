@@ -84,7 +84,6 @@
         var path = u.split(/[?#]/)[0].toLowerCase();
         var isMedia = /\.(m3u8|mpd|ts|m4s|mp4|m4v|webm|mov)(\.|$)/.test(path) || path.endsWith(".m3u8") || path.endsWith(".mpd");
         if (!isYt && !isMedia) return;
-        if (isYt && u.indexOf("range=") === -1) return;
         var base = u.replace(/[?&]range=[^&]*/, "");
         if (netSeen[base]) return;
         netSeen[base] = true;
