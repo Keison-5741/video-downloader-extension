@@ -1,0 +1,962 @@
+(() => {
+  "use strict";
+  if (window.__VDL_LOADED__) return;
+  window.__VDL_LOADED__ = true;
+
+  const MAX_ITEMS = 30;
+  const MEDIA_RE = /\.(mp4|m4v|webm|ogv|ogg|oga|m3u8|mpd|ts|m4s|mov)(\?|#|$)/i;
+
+  const VdlCSS = `
+:host { all: initial; }
+* { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+.vdl-root { position: fixed; top: 72px; right: 20px; width: 460px; max-width: calc(100vw - 40px); max-height: calc(100vh - 96px); background: #1b1b1d; color: #e7e7ea; border: 1px solid #2c2c30; border-radius: 14px; box-shadow: 0 18px 50px rgba(0,0,0,0.55); z-index: 2147483647; display: none; flex-direction: column; overflow: hidden; font-size: 14px; line-height: 1.45; cursor: default; }
+.vdl-root.open { display: flex; }
+.vdl-drag { height: 14px; flex: 0 0 auto; cursor: move; background: linear-gradient(#232327,#1b1b1d); border-bottom: 1px solid #2c2c30; display: flex; align-items: center; justify-content: center; color: #6a6a70; }
+.vdl-drag::before { content: ""; width: 40px; height: 4px; border-radius: 4px; background: #3a3a40; }
+.vdl-scroll { overflow-y: auto; overflow-x: hidden; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+.vdl-scroll::-webkit-scrollbar { width: 10px; }
+.vdl-scroll::-webkit-scrollbar-thumb { background: #34343a; border-radius: 8px; }
+.vdl-premium { background: #232328; border: 1px solid #303036; border-radius: 12px; padding: 14px; position: relative; }
+.vdl-premium h3 { margin: 0 0 8px; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+.vdl-premium p { margin: 0; color: #b6b6bd; font-size: 13px; }
+.vdl-premium .vdl-gem { color: #4dabf7; }
+.vdl-x { position: absolute; top: 10px; right: 10px; background: none; border: none; color: #8a8a90; cursor: pointer; font-size: 16px; line-height: 1; }
+.vdl-x:hover { color: #fff; }
+.vdl-empty { text-align: center; color: #8a8a90; padding: 28px 12px; font-size: 13px; }
+.vdl-media { background: #232328; border: 1px solid #303036; border-radius: 12px; overflow: hidden; }
+.vdl-media-body { display: flex; gap: 12px; padding: 12px 12px 8px; }
+.vdl-thumb { position: relative; width: 168px; height: 94px; flex: 0 0 auto; border-radius: 8px; background: #0f0f11 center/cover no-repeat; overflow: hidden; }
+.vdl-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.vdl-thumb .vdl-play { position: absolute; left: 8px; bottom: 8px; width: 22px; height: 22px; border-radius: 6px; background: rgba(220,53,69,0.9); color: #fff; display: flex; align-items: center; justify-content: center; font-size: 11px; }
+.vdl-thumb .vdl-dur { position: absolute; right: 8px; bottom: 8px; background: rgba(0,0,0,0.75); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 5px; }
+.vdl-thumb .vdl-star { position: absolute; left: 8px; top: 8px; color: #ffd43b; font-size: 14px; }
+.vdl-media-info { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.vdl-media-title { font-size: 13.5px; color: #f1f1f4; margin: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.vdl-badge { display: inline-block; font-size: 10px; font-weight: 700; letter-spacing: 0.4px; color: #9ec5ff; border: 1px solid #35507a; background: #16243a; border-radius: 4px; padding: 1px 5px; margin-right: 6px; vertical-align: middle; }
+.vdl-badge2 { color: #b6b6bd; border-color: #3a3a42; background: #26262b; font-weight: 600; }
+.vdl-badge3 { color: #a5d6a7; border-color: #2e4d33; background: #16241a; }
+.vdl-media-bar { display: flex; align-items: center; gap: 8px; padding: 2px 12px 12px; }
+.vdl-select { background: #2a2a30; color: #e7e7ea; border: 1px solid #3a3a42; border-radius: 8px; padding: 6px 8px; font-size: 12px; cursor: pointer; max-width: 96px; }
+.vdl-select:disabled { opacity: 0.55; cursor: default; }
+.vdl-iconbtn { background: #2a2a30; border: 1px solid #3a3a42; color: #cfcfd4; border-radius: 8px; width: 34px; height: 34px; display: flex; align-items: center; justify-content: center; cursor: pointer; font-size: 15px; flex: 0 0 auto; }
+.vdl-iconbtn:hover { background: #34343c; }
+.vdl-download { margin-left: auto; background: #2f6df6; color: #fff; border: none; border-radius: 8px 0 0 8px; padding: 8px 16px; font-size: 13px; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.vdl-download:hover { background: #3b78ff; }
+.vdl-download:disabled { opacity: 0.6; cursor: default; }
+.vdl-chev { margin-left: -6px; background: #2f6df6; color: #fff; border: none; border-radius: 0 8px 8px 0; width: 28px; cursor: pointer; font-size: 12px; flex: 0 0 auto; }
+.vdl-chev:hover { background: #3b78ff; }
+.vdl-menu-wrap { margin-left: auto; position: relative; }
+.vdl-progress { height: 4px; background: #2a2a30; border-radius: 4px; overflow: hidden; margin: 0 12px 12px; display: none; }
+.vdl-progress.on { display: block; }
+.vdl-progress > i { display: block; height: 100%; width: 0%; background: #2f6df6; transition: width 0.2s; }
+.vdl-help { background: #232328; border: 1px solid #303036; border-radius: 12px; padding: 14px; position: relative; }
+.vdl-help h4 { margin: 0 0 6px; font-size: 14px; }
+.vdl-help p { margin: 0 0 12px; color: #b6b6bd; font-size: 13px; }
+.vdl-help-actions { display: flex; gap: 10px; justify-content: flex-end; }
+.vdl-btn { background: #2a2a30; border: 1px solid #3a3a42; color: #e7e7ea; border-radius: 8px; padding: 8px 14px; font-size: 13px; cursor: pointer; }
+.vdl-btn:hover { background: #34343c; }
+.vdl-footer { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; padding: 10px 12px; border-top: 1px solid #2c2c30; background: #17171a; }
+.vdl-footer .vdl-spacer { flex: 1 1 auto; }
+.vdl-menu { position: absolute; bottom: 42px; right: 0; background: #2a2a30; border: 1px solid #3a3a42; border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); min-width: 180px; padding: 6px; display: none; z-index: 10; }
+.vdl-menu.open { display: block; }
+.vdl-menu button { display: block; width: 100%; text-align: left; background: none; border: none; color: #e7e7ea; padding: 8px 10px; border-radius: 7px; cursor: pointer; font-size: 13px; }
+.vdl-menu button:hover { background: #34343c; }
+.vdl-modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.45); display: none; align-items: center; justify-content: center; z-index: 2147483648; }
+.vdl-modal-backdrop.open { display: flex; }
+.vdl-modal { background: #1f1f23; border: 1px solid #303036; border-radius: 14px; width: 340px; max-width: calc(100vw - 40px); padding: 18px; }
+.vdl-modal h3 { margin: 0 0 14px; font-size: 15px; }
+.vdl-field { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #2a2a30; font-size: 13px; }
+.vdl-field:last-of-type { border-bottom: none; }
+.vdl-check { width: 18px; height: 18px; accent-color: #2f6df6; }
+.vdl-modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+.vdl-toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%) translateY(20px); background: #2a2a30; color: #fff; border: 1px solid #3a3a42; padding: 10px 16px; border-radius: 10px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity 0.2s, transform 0.2s; z-index: 2147483648; max-width: 80vw; }
+.vdl-toast.on { opacity: 1; transform: translateX(-50%) translateY(0); }
+.vdl-toast.err { border-color: #b23b4b; }
+.vdl-handle { position: fixed; right: 20px; bottom: 20px; width: 48px; height: 48px; border-radius: 50%; background: #2f6df6; color: #fff; border: none; box-shadow: 0 8px 24px rgba(47,109,246,0.5); cursor: pointer; z-index: 2147483646; display: flex; align-items: center; justify-content: center; font-size: 20px; }
+.vdl-handle:hover { background: #3b78ff; }
+`;
+
+  let items = [];
+  let settings = { saveAs: false, filenameStyle: "title" };
+  let premiumDismissed = false;
+  let root = null;
+  let shadow = null;
+  let scrollEl = null;
+  let pollTimer = null;
+  let open = false;
+
+  function sendBg(msg) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(msg, (res) => {
+          if (chrome.runtime.lastError) resolve({ ok: false, error: chrome.runtime.lastError.message });
+          else resolve(res || { ok: false, error: "no response" });
+        });
+      } catch (e) {
+        resolve({ ok: false, error: String(e) });
+      }
+    });
+  }
+
+  function b64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function bytesToText(bytes) {
+    return new TextDecoder().decode(bytes);
+  }
+  function hexToBytes(hex) {
+    let h = String(hex).replace(/^0x/i, "").trim();
+    if (h.length < 16) h = "0".repeat(16 - h.length) + h;
+    h = h.slice(-16);
+    const out = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) out[i] = parseInt(h.substr(i * 2, 2), 16) || 0;
+    return out;
+  }
+  function resolveUrl(base, rel) {
+    try { return new URL(rel, base).href; } catch (e) { return rel; }
+  }
+  function hashStr(s) {
+    let h = 0;
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+    return h.toString(36);
+  }
+  function fmtDur(sec) {
+    if (!isFinite(sec) || sec <= 0) return "";
+    sec = Math.round(sec);
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    const p = (n) => (n < 10 ? "0" + n : "" + n);
+    return h > 0 ? h + ":" + p(m) + ":" + p(s) : m + ":" + p(s);
+  }
+
+  function guessKind(url) {
+    if (!url) return "unknown";
+    if (url.indexOf("blob:") === 0) return "blob";
+    const u = url.split(/[?#]/)[0].toLowerCase();
+    if (u.endsWith(".m3u8")) return "hls";
+    if (u.endsWith(".mp4") || u.endsWith(".m4v") || u.endsWith(".mov")) return "mp4";
+    if (u.endsWith(".webm")) return "webm";
+    if (u.endsWith(".mpd")) return "dash";
+    if (u.endsWith(".ogv") || u.endsWith(".ogg") || u.endsWith(".oga")) return "ogg";
+    if (u.endsWith(".m4s")) return "m4s";
+    if (u.endsWith(".ts")) return "ts";
+    return "unknown";
+  }
+  function kindLabel(k) {
+    return { hls: "HLS", mp4: "MP4", webm: "WEBM", dash: "DASH", ogg: "OGG", m4s: "FMP4", ts: "TS", blob: "MSE" }[k] || "MEDIA";
+  }
+  function extFor(k) {
+    return { hls: "ts", mp4: "mp4", webm: "webm", dash: "mpd", ogg: "ogg", m4s: "mp4", ts: "ts" }[k] || "mp4";
+  }
+
+  function mediaTitle(el, url) {
+    const grab = (node) => (node && node.textContent ? node.textContent.trim() : "");
+    const cand = [
+      el ? el.getAttribute("title") : null,
+      el ? el.getAttribute("aria-label") : null,
+      el ? (el.closest("[data-title]") || {}).getAttribute ? (el.closest("[data-title]").getAttribute("data-title") || null) : null : null,
+      el ? grab((el.closest("figure") || {}).querySelector ? el.closest("figure").querySelector("figcaption") : null) : null,
+      el ? grab((el.closest("article") || {}).querySelector ? el.closest("article").querySelector("h1,h2,h3") : null) : null
+    ];
+    for (const c of cand) if (c && c.trim()) return c.trim().slice(0, 180);
+    const h = document.querySelector("h1,h2");
+    if (h && h.textContent.trim()) return h.textContent.trim().slice(0, 180);
+    if (url && url.indexOf("blob:") === 0) return (document.title || "video").trim().slice(0, 180);
+    let base = "";
+    try { base = decodeURIComponent((url || "").split("/").pop() || ""); } catch (e) { base = (url || "").split("/").pop() || ""; }
+    return base.replace(/\.[a-z0-9]{2,5}$/i, "") || document.title || "media";
+  }
+
+  function captureThumb(el) {
+    try {
+      const w = el.videoWidth, h = el.videoHeight;
+      if (!w || !h) return el.poster || null;
+      const c = document.createElement("canvas");
+      c.width = 168; c.height = 94;
+      const ctx = c.getContext("2d");
+      const scale = Math.max(c.width / w, c.height / h);
+      const dw = w * scale, dh = h * scale;
+      ctx.drawImage(el, (c.width - dw) / 2, (c.height - dh) / 2, dw, dh);
+      return c.toDataURL("image/jpeg", 0.6);
+    } catch (e) {
+      return el.poster || null;
+    }
+  }
+
+  function makeItem(url, el, source) {
+    const kind = guessKind(url);
+    const id = hashStr(url);
+    const existing = items.find((i) => i.id === id);
+    if (existing) {
+      existing.el = el || existing.el;
+      existing.source = source || existing.source;
+      if (el && el.duration && isFinite(el.duration)) existing.duration = el.duration;
+      existing.title = mediaTitle(el, url);
+      return existing;
+    }
+    const item = {
+      id,
+      url,
+      kind,
+      el,
+      source,
+      title: mediaTitle(el, url),
+      duration: el && isFinite(el.duration) ? el.duration : 0,
+      thumb: null,
+      variants: null,
+      quality: "auto",
+      format: null,
+      added: Date.now()
+    };
+    if (el) {
+      item.thumb = captureThumb(el);
+      if (el.videoWidth && el.videoHeight) item.res = el.videoWidth + "x" + el.videoHeight;
+    }
+    items.unshift(item);
+    if (items.length > MAX_ITEMS) items.length = MAX_ITEMS;
+    return item;
+  }
+
+  function scanDom() {
+    const els = document.querySelectorAll("video, audio");
+    els.forEach((el) => {
+      const urls = [];
+      if (el.currentSrc) urls.push(el.currentSrc);
+      if (el.src) urls.push(el.src);
+      (el.querySelectorAll ? el.querySelectorAll("source") : []).forEach((s) => {
+        if (s.src) urls.push(s.src);
+      });
+      urls.forEach((u) => { if (u) makeItem(u, el, "dom"); });
+    });
+  }
+
+  function scanNetwork() {
+    try {
+      const entries = performance.getEntriesByType("resource");
+      for (const e of entries) {
+        const u = e.name;
+        if (!u || !MEDIA_RE.test(u)) continue;
+        if (u.indexOf("blob:") === 0) continue;
+        const kind = guessKind(u);
+        if (kind === "m4s" || kind === "ts") continue;
+        makeItem(u, null, "network");
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  // ---------- YouTube: capture live signed stream urls (main world) + metadata ----------
+  let ytMeta = { title: null, duration: 0, loaded: false };
+  let ytStreamSeen = {};
+
+  function isYouTubeWatchPage() {
+    const h = location.hostname;
+    if (!/(^|\.)youtube(-nocookie)?\.com$/.test(h)) return false;
+    return /\/(watch(\?|$)|embed\/|shorts\/)/.test(location.href);
+  }
+
+  function matchBrace(text, start) {
+    let depth = 0, inStr = false, esc = false;
+    for (let j = start; j < text.length; j++) {
+      const c = text[j];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (c === "\\") esc = true;
+        else if (c === '"') inStr = false;
+      } else {
+        if (c === '"') inStr = true;
+        else if (c === "{") depth++;
+        else if (c === "}") { depth--; if (depth === 0) return j; }
+      }
+    }
+    return -1;
+  }
+
+  function readYtPlayerResponse() {
+    let scripts;
+    try { scripts = document.querySelectorAll("script"); } catch (e) { return null; }
+    for (const s of scripts) {
+      const t = s.textContent || "";
+      const idx = t.indexOf("ytInitialPlayerResponse");
+      if (idx === -1) continue;
+      const eq = t.indexOf("=", idx);
+      if (eq === -1) continue;
+      const start = t.indexOf("{", eq);
+      if (start === -1) continue;
+      const end = matchBrace(t, start);
+      if (end === -1) continue;
+      try { return JSON.parse(t.slice(start, end + 1)); } catch (e) {}
+    }
+    return null;
+  }
+
+  function captureYtThumb() {
+    let v = null;
+    try { v = document.querySelector("video"); } catch (e) {}
+    if (v) { try { return captureThumb(v); } catch (e) { return v.poster || null; } }
+    return null;
+  }
+
+  function refreshYtMeta() {
+    if (ytMeta.loaded || !isYouTubeWatchPage()) return;
+    try {
+      const resp = readYtPlayerResponse();
+      if (resp && resp.videoDetails) {
+        ytMeta.title = resp.videoDetails.title || document.title;
+        ytMeta.duration = resp.videoDetails.lengthSeconds ? parseFloat(resp.videoDetails.lengthSeconds) : 0;
+        ytMeta.loaded = true;
+        items.forEach((i) => { if (i.ytStream) { i.title = ytMeta.title; i.duration = ytMeta.duration; } });
+      }
+    } catch (e) {}
+  }
+
+  function ytStreamDownloadUrl(base) {
+    if (!base) return base;
+    if (/[?&]range=/.test(base)) return base;
+    return base + "&range=0-999999999";
+  }
+
+  function addYtStreamUrl(base) {
+    if (!base || ytStreamSeen[base]) return;
+    ytStreamSeen[base] = true;
+    let kind = "mp4", tag = "STREAM", label = "Stream";
+    try {
+      const qi = base.indexOf("?");
+      const q = qi >= 0 ? base.slice(qi + 1) : "";
+      const ms = (q.match(/[?&]ms=([^&]+)/) || [])[1] || "";
+      const mm = (q.match(/[?&]mm=([^&]+)/) || [])[1] || "";
+      const isAudio = /au/.test(ms) && !/vi/.test(ms);
+      const isVideo = /vi/.test(ms) || (mm && mm.indexOf("video") !== -1);
+      if (isAudio) { tag = "AUD"; label = "Audio"; kind = "ogg"; }
+      else if (isVideo) { tag = "VID"; label = "Video"; }
+      if (!isAudio && mm.indexOf("webm") !== -1) kind = "webm";
+    } catch (e) {}
+    const id = hashStr(base);
+    const existing = items.find((i) => i.id === id);
+    const title = ytMeta.title || document.title || "YouTube";
+    const ext = kind === "webm" ? "webm" : (tag === "AUD" ? "m4a" : "mp4");
+    if (existing) {
+      existing.tag = tag; existing.label = label; existing.kind = kind; existing.ext = ext;
+      existing.title = title; existing.duration = ytMeta.duration || existing.duration;
+    } else {
+      items.unshift({
+        id, url: base, yt: true, ytStream: true, tag, label, kind, ext,
+        title, duration: ytMeta.duration || 0, thumb: captureYtThumb(),
+        source: "youtube", quality: "auto", format: null, added: Date.now()
+      });
+      if (items.length > MAX_ITEMS) items.length = MAX_ITEMS;
+    }
+    if (open) render();
+  }
+
+  function rescan() {
+    scanDom();
+    scanNetwork();
+    refreshYtMeta();
+    render();
+  }
+
+  async function fetchUrl(url) {
+    const r = await sendBg({ type: "vdl:fetch-url", url });
+    if (!r || !r.result) return { ok: false, error: r && r.error };
+    return r.result;
+  }
+
+  function parseAttrs(s) {
+    const attrs = {};
+    const re = /([A-Z0-9_-]+)=("([^"]*)"|[^,]*)/g;
+    let m;
+    while ((m = re.exec(s))) attrs[m[1]] = m[3] !== undefined ? m[3] : (m[2] || "").trim();
+    return attrs;
+  }
+
+  function parseM3U8(text, baseUrl) {
+    const lines = text.split(/\r?\n/);
+    const out = { isMaster: false, variants: [], segments: [], inits: [], key: null };
+    for (let i = 0; i < lines.length; i++) {
+      const line = (lines[i] || "").trim();
+      if (!line) continue;
+      if (line.startsWith("#EXT-X-STREAM-INF:")) {
+        out.isMaster = true;
+        const attrs = parseAttrs(line.slice("#EXT-X-STREAM-INF:".length));
+        const nxt = (lines[i + 1] || "").trim();
+        const uri = nxt && !nxt.startsWith("#") ? nxt : "";
+        out.variants.push({ attrs, uri: uri ? resolveUrl(baseUrl, uri) : null });
+      } else if (line.startsWith("#EXT-X-KEY:")) {
+        const attrs = parseAttrs(line.slice("#EXT-X-KEY:".length));
+        if (attrs.METHOD && attrs.METHOD !== "NONE" && attrs.URI) {
+          out.key = { method: attrs.METHOD, uri: resolveUrl(baseUrl, attrs.URI), iv: attrs.IV };
+        } else if (attrs.METHOD === "NONE") out.key = null;
+      } else if (line.startsWith("#EXT-X-MAP:")) {
+        const attrs = parseAttrs(line.slice("#EXT-X-MAP:".length));
+        if (attrs.URI) out.inits.push(resolveUrl(baseUrl, attrs.URI));
+      } else if (line.startsWith("#EXTINF:")) {
+        out._inf = parseFloat(line.slice("#EXTINF:".length).split(",")[0]) || 0;
+      } else if (!line.startsWith("#")) {
+        if (!out.isMaster) out.segments.push({ uri: resolveUrl(baseUrl, line), duration: out._inf || 0, key: out.key });
+      }
+    }
+    return out;
+  }
+
+  async function aesDecrypt(data, keyBytes, ivHex) {
+    const sub = (self.crypto || self.msCrypto) && (self.crypto || self.msCrypto).subtle;
+    if (!sub) return data;
+    const iv = ivHex ? hexToBytes(ivHex) : new Uint8Array(16);
+    const key = await sub.importKey("raw", keyBytes, { name: "AES-CBC" }, false, ["decrypt"]);
+    const out = await sub.decrypt({ name: "AES-CBC", iv: iv.buffer }, key, data);
+    return new Uint8Array(out);
+  }
+
+  async function fetchBytes(url) {
+    const r = await fetchUrl(url);
+    if (!r.ok) throw new Error("fetch failed: " + (r.error || ("HTTP " + r.status)));
+    return b64ToBytes(r.base64);
+  }
+
+  function variantLabel(v, i) {
+    const a = v.attrs || {};
+    const res = a.RESOLUTION ? a.RESOLUTION.split("x")[1] : null;
+    const bw = parseInt(a.BANDWIDTH, 10);
+    let s = res ? res + "p" : (bw ? Math.round(bw / 1000) + "kbps" : "variant");
+    if (a.CODECS) s += " · " + a.CODECS.split(",")[0];
+    return s;
+  }
+
+  async function loadHls(item, quality) {
+    let master = await fetchBytes(item.url);
+    let playlist = parseM3U8(bytesToText(master), item.url);
+    if (playlist.isMaster) {
+      const idx = quality === "auto" || quality == null ? bestVariantIndex(playlist.variants) : quality;
+      const v = playlist.variants[idx];
+      if (!v || !v.uri) throw new Error("no playable variant");
+      const variantBytes = await fetchBytes(v.uri);
+      playlist = parseM3U8(bytesToText(variantBytes), v.uri);
+    }
+    return playlist;
+  }
+
+  function bestVariantIndex(variants) {
+    let best = 0, bestBw = -1;
+    variants.forEach((v, i) => {
+      const bw = parseInt((v.attrs || {}).BANDWIDTH, 10) || 0;
+      if (bw > bestBw) { bestBw = bw; best = i; }
+    });
+    return best;
+  }
+
+  async function downloadHls(item, quality, onProgress) {
+    const playlist = await loadHls(item, quality);
+    if (!playlist.segments.length) throw new Error("no segments found");
+    const first = playlist.segments[0].uri.split(/[?#]/)[0].toLowerCase();
+    const isTs = first.endsWith(".ts");
+    const mime = isTs ? "video/mp2t" : "video/mp4";
+    const ext = isTs ? "ts" : "mp4";
+
+    const parts = [];
+    for (const init of playlist.inits) parts.push(await fetchBytes(init));
+
+    const keyCache = {};
+    async function getKey(seg) {
+      if (!seg.key || seg.key.method !== "AES-128") return null;
+      if (!keyCache[seg.key.uri]) keyCache[seg.key.uri] = await fetchBytes(seg.key.uri);
+      return { key: keyCache[seg.key.uri], iv: seg.key.iv };
+    }
+
+    const segs = playlist.segments;
+    const n = segs.length;
+    await mapPool(segs, 4, async (seg, i) => {
+      let bytes = await fetchBytes(seg.uri);
+      const k = await getKey(seg);
+      if (k) bytes = await aesDecrypt(bytes, k.key, k.iv);
+      parts.push(bytes);
+      onProgress(i + 1, n);
+    });
+
+    const blob = new Blob(parts, { type: mime });
+    return { blob, ext, mime };
+  }
+
+  async function mapPool(list, limit, fn) {
+    const results = new Array(list.length);
+    let idx = 0;
+    async function worker() {
+      for (;;) {
+        const i = idx++;
+        if (i >= list.length) break;
+        results[i] = await fn(list[i], i);
+      }
+    }
+    const workers = [];
+    for (let i = 0; i < Math.min(limit, list.length); i++) workers.push(worker());
+    await Promise.all(workers);
+    return results;
+  }
+
+  function baseName(item) {
+    let base = settings.filenameStyle === "url"
+      ? (item.url.split("/").pop() || "video")
+      : item.title;
+    base = base.replace(/\.[a-z0-9]{2,5}$/i, "").replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_").replace(/\s+/g, " ").trim().slice(0, 160);
+    return base || "video";
+  }
+  function buildFilename(item, ext) {
+    return baseName(item) + "." + ext;
+  }
+
+  function saveBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+
+  function requestMse(timeout) {
+    return new Promise((resolve) => {
+      const id = "vdl" + Math.random().toString(36).slice(2);
+      let done = false;
+      const timer = setTimeout(() => finish({ buffers: [], stats: null }), timeout || 2500);
+      function handler(ev) {
+        if (ev.data && ev.data.type === "vdl:mse-data" && ev.data.id === id) {
+          finish({ buffers: ev.data.buffers || [], stats: ev.data.stats || null });
+        }
+      }
+      function finish(res) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        window.removeEventListener("message", handler);
+        try {
+          console.info("[VDL] mse-get response: buffers=" + (res.buffers ? res.buffers.length : 0) + " stats=" + JSON.stringify(res.stats));
+        } catch (e) {}
+        resolve(res);
+      }
+      window.addEventListener("message", handler);
+      try {
+        window.postMessage({ type: "vdl:mse-get", id }, "*");
+      } catch (e) {
+        finish({ buffers: [], stats: null });
+      }
+    });
+  }
+
+  async function downloadMse(item) {
+    const res = await requestMse();
+    const buffers = res && res.buffers ? res.buffers : [];
+    const stats = res && res.stats ? res.stats : null;
+    const tracks = buffers.filter((b) => b && b.byteLength > 0);
+    if (!tracks.length) {
+      const msg = stats
+        ? "MSE 未抓到：hooked=" + stats.hooked + " buffers=" + stats.buffers + " bytes=" + stats.totalBytes + " appends=" + stats.appends
+        : "MSE 未抓到：main-world hook 無回應（腳本未注入或跨世界訊息失敗）";
+      toast(msg, true);
+      return;
+    }
+    const base = baseName(item);
+    tracks.forEach((ab, i) => {
+      const blob = new Blob([ab], { type: "video/mp4" });
+      const suffix = tracks.length > 1 ? "_" + (i + 1) : "";
+      saveBlob(blob, base + suffix + ".mp4");
+    });
+    const totalBytes = tracks.reduce((s, ab) => s + ab.byteLength, 0);
+    const mb = (totalBytes / 1048576).toFixed(1);
+    toast("已存 " + tracks.length + " 軌 fMP4（僅含已緩衝 " + mb + " MB，非完整）。YouTube 請改用 YT 項目下完整檔。", totalBytes < 20 * 1048576);
+  }
+
+  function startDownload(item) {
+    const k = item.kind;
+    if (k === "blob") {
+      downloadMse(item);
+      return;
+    }
+    if (k === "dash") {
+      toast("DASH (.mpd) download is not supported in this build.", true);
+      return;
+    }
+    if (k === "hls") {
+      if (item.format === "m3u8") {
+        fetchBytes(item.url).then((b) => {
+          const text = bytesToText(b);
+          saveBlob(new Blob([text], { type: "application/vnd.apple.mpegurl" }), buildFilename(item, "m3u8"));
+          toast("Saved playlist");
+        }).catch((e) => toast("Failed: " + e.message, true));
+        return;
+      }
+      const btn = item._btn;
+      if (btn) { btn.disabled = true; }
+      const prog = item._prog;
+      if (prog) prog.classList.add("on");
+      downloadHls(item, item.quality, (cur, tot) => {
+        if (prog) prog.firstElementChild.style.width = Math.round((cur / tot) * 100) + "%";
+      }).then((r) => {
+        saveBlob(r.blob, buildFilename(item, r.ext));
+        toast("Saved " + buildFilename(item, r.ext));
+      }).catch((e) => toast("Download failed: " + e.message, true)).finally(() => {
+        if (btn) btn.disabled = false;
+        if (prog) { prog.classList.remove("on"); if (prog.firstElementChild) prog.firstElementChild.style.width = "0%"; }
+      });
+      return;
+    }
+    const ext = item.ext || extFor(k);
+    const dlUrl = item.ytStream ? ytStreamDownloadUrl(item.url) : item.url;
+    sendBg({
+      type: "vdl:download-url",
+      url: dlUrl,
+      filename: settings.filenameStyle === "url" ? undefined : baseName(item),
+      ext,
+      saveAs: settings.saveAs
+    }).then((r) => {
+      if (r.ok) toast("Download started");
+      else toast("Download failed: " + r.error, true);
+    });
+  }
+
+  // ---------- UI ----------
+
+  function ensureUi() {
+    if (root) return;
+    root = document.createElement("div");
+    root.className = "vdl-host";
+    shadow = root.attachShadow({ mode: "open" });
+
+    const style = document.createElement("style");
+    style.textContent = VdlCSS;
+    shadow.appendChild(style);
+
+    const rootEl = document.createElement("div");
+    rootEl.className = "vdl-root";
+    shadow.appendChild(rootEl);
+
+    const handle = document.createElement("button");
+    handle.className = "vdl-handle";
+    handle.title = "Video Downloader";
+    handle.innerHTML = "&#8595;";
+    shadow.appendChild(handle);
+    handle.addEventListener("click", () => togglePanel(true));
+
+    const backdrop = document.createElement("div");
+    backdrop.className = "vdl-modal-backdrop";
+    shadow.appendChild(backdrop);
+
+    const toastEl = document.createElement("div");
+    toastEl.className = "vdl-toast";
+    shadow.appendChild(toastEl);
+
+    rootEl.innerHTML =
+      '<div class="vdl-drag"></div>' +
+      '<div class="vdl-scroll"></div>' +
+      '<div class="vdl-footer">' +
+      '  <button class="vdl-iconbtn" data-act="settings" title="Settings">&#9881;</button>' +
+      '  <button class="vdl-iconbtn" data-act="history" title="History">&#128339;</button>' +
+      '  <button class="vdl-iconbtn" data-act="clear" title="Clear list">&#128465;</button>' +
+      '  <span class="vdl-spacer"></span>' +
+      '  <button class="vdl-iconbtn" data-act="help" title="Help">&#63;</button>' +
+      '  <button class="vdl-iconbtn" data-act="pin" title="Pin/Unpin">&#128204;</button>' +
+      '</div>';
+
+    scrollEl = rootEl.querySelector(".vdl-scroll");
+
+    rootEl.addEventListener("click", (e) => {
+      const t = e.target.closest("[data-act]");
+      if (!t) return;
+      const act = t.getAttribute("data-act");
+      if (act === "settings") openSettings();
+      else if (act === "history") rescan();
+      else if (act === "clear") { items = []; render(); toast("List cleared"); }
+      else if (act === "help") { helpVisible = !helpVisible; render(); }
+      else if (act === "force") { rescan(); toast("Re-scanned page"); }
+      else if (act === "report") { toast("Thanks for the report."); }
+      else if (act === "pin") { pinned = !pinned; t.style.background = pinned ? "#2f6df6" : ""; if (pinned) keepAbove(); }
+    });
+
+    wireDrag(rootEl, rootEl.querySelector(".vdl-drag"));
+
+    document.documentElement.appendChild(root);
+  }
+
+  let pinned = false;
+  function keepAbove() {
+    if (pinned && root) root.style.zIndex = "2147483647";
+  }
+
+  function render() {
+    if (!scrollEl) return;
+    let html = "";
+    if (!premiumDismissed) {
+      html +=
+        '<div class="vdl-premium">' +
+        '  <h3><span class="vdl-gem">&#9670;</span> Video Downloader</h3>' +
+        '  <p>Detects MP4, WebM and HLS streams on this page and downloads them in one click.</p>' +
+        '  <button class="vdl-x" data-close="premium" title="Dismiss">&#10005;</button>' +
+        '</div>';
+    }
+    if (!items.length) {
+      html += '<div class="vdl-empty">No media detected yet.<br>Start playing the video, then use Force detection.</div>';
+    }
+    items.forEach((it) => { html += mediaCard(it); });
+    html += helpCard();
+    scrollEl.innerHTML = html;
+
+    scrollEl.querySelectorAll("[data-close='premium']").forEach((b) => b.addEventListener("click", () => { premiumDismissed = true; render(); }));
+    items.forEach((it) => wireCard(it));
+    if (helpVisible) scrollEl.querySelector(".vdl-help").style.display = "";
+  }
+
+  let helpVisible = false;
+
+  function helpCard() {
+    if (!helpVisible) return "";
+    return (
+      '<div class="vdl-help">' +
+      '  <h4>Can\'t see the media you\'re looking for?</h4>' +
+      '  <p>Start the video (and skip ads if any) to help detect the media. Or report missing media.</p>' +
+      '  <div class="vdl-help-actions">' +
+      '    <button class="vdl-btn" data-act="force">Force detection</button>' +
+      '    <button class="vdl-btn" data-act="report">Report</button>' +
+      '  </div>' +
+      '</div>'
+    );
+  }
+
+  function fmtOpts(it) {
+    if (it.kind === "hls") {
+      return '<option value="auto">Auto</option><option value="m3u8">HLS (.m3u8)</option>';
+    }
+    return '<option value="' + extFor(it.kind) + '">' + kindLabel(it.kind) + "</option>";
+  }
+
+  function qualOpts(it) {
+    if (it.kind === "hls" && it.variants && it.variants.length) {
+      let o = '<option value="auto">Auto</option>';
+      it.variants.forEach((v, i) => { o += '<option value="' + i + '">' + variantLabel(v, i) + "</option>"; });
+      return o;
+    }
+    return '<option value="auto">' + (it.res || "Auto") + "</option>";
+  }
+
+  function resLabel(it) {
+    if (it.label) return it.label;
+    if (it.res) { const m = it.res.match(/(\d+)x(\d+)/i); if (m) return m[2] + "p"; return it.res; }
+    return "";
+  }
+
+  function mediaCard(it) {
+    const thumbBg = it.thumb ? ' style="background-image:url(' + it.thumb + ')"' : "";
+    const dur = fmtDur(it.duration);
+    const star = it.source === "dom" ? '<span class="vdl-star">&#9733;</span>' : "";
+    const play = '<span class="vdl-play">&#9654;</span>';
+    const durTag = dur ? '<span class="vdl-dur">' + dur + "</span>" : "";
+    const badgeMain = it.yt ? (it.tag || "YT") : kindLabel(it.kind);
+    const badgeCls = it.yt && (it.tag === "DASH" || it.tag === "AUD") ? "vdl-badge vdl-badge3" : "vdl-badge";
+    const subLabel = resLabel(it);
+    const subBadge = subLabel ? '<span class="vdl-badge vdl-badge2">' + escapeHtml(subLabel) + "</span>" : "";
+    const leftCtrl = it.kind === "hls" ? '<select class="vdl-select" data-c="quality">' + qualOpts(it) + "</select>" : "";
+    return (
+      '<div class="vdl-media" data-id="' + it.id + '">' +
+      '  <div class="vdl-media-body">' +
+      '    <div class="vdl-thumb"' + thumbBg + ">" + play + star + durTag + "</div>" +
+      '    <div class="vdl-media-info">' +
+      '      <div class="vdl-media-title"><span class="' + badgeCls + '">' + badgeMain + "</span>" + subBadge + escapeHtml(it.title) + "</div>" +
+      "    </div>" +
+      "  </div>" +
+      '  <div class="vdl-media-bar">' +
+      "    " + leftCtrl +
+      '    <div class="vdl-menu-wrap">' +
+      '      <button class="vdl-download" data-c="download">&#8595; Download</button>' +
+      '      <button class="vdl-chev" data-c="chev" title="Options">&#9662;</button>' +
+      '      <div class="vdl-menu" data-c="menu">' +
+      '        <button data-m="saveas">Download (ask where)</button>' +
+      '        <button data-m="rename">Rename</button>' +
+      '        <button data-m="copy">Copy URL</button>' +
+      "      </div>" +
+      "    </div>" +
+      "  </div>" +
+      '  <div class="vdl-progress"><i></i></div>' +
+      "</div>"
+    );
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function wireCard(it) {
+    const card = scrollEl.querySelector('.vdl-media[data-id="' + it.id + '"]');
+    if (!card) return;
+    it._btn = card.querySelector('[data-c="download"]');
+    it._prog = card.querySelector(".vdl-progress");
+    const qual = card.querySelector('[data-c="quality"]');
+    const menu = card.querySelector('[data-c="menu"]');
+    const chev = card.querySelector('[data-c="chev"]');
+
+    if (qual) {
+      qual.value = it.quality || "auto";
+      qual.addEventListener("change", () => { it.quality = qual.value; });
+    }
+    it._btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      maybeLoadVariants(it).then(() => startDownload(it));
+    });
+    if (chev) {
+      chev.addEventListener("click", (e) => {
+        e.stopPropagation();
+        menu.classList.toggle("open");
+      });
+    }
+    menu.addEventListener("click", (e) => {
+      const m = e.target.closest("[data-m]");
+      if (!m) return;
+      e.stopPropagation();
+      const act = m.getAttribute("data-m");
+      if (act === "saveas") {
+        const was = settings.saveAs;
+        settings.saveAs = !was;
+        startDownload(it);
+        settings.saveAs = was;
+      } else if (act === "copy") {
+        if (navigator.clipboard) navigator.clipboard.writeText(it.url);
+        toast("URL copied");
+      } else if (act === "rename") {
+        const nv = prompt("Rename", it.title);
+        if (nv && nv.trim()) { it.title = nv.trim(); render(); }
+      }
+      menu.classList.remove("open");
+    });
+  }
+
+  function defaultFormat(it) {
+    if (it.kind === "hls") return "auto";
+    return extFor(it.kind);
+  }
+
+  async function maybeLoadVariants(it) {
+    if (it.kind === "hls" && !it.variants) {
+      try {
+        const bytes = await fetchBytes(it.url);
+        const p = parseM3U8(bytesToText(bytes), it.url);
+        if (p.isMaster) it.variants = p.variants;
+        render();
+      } catch (e) {}
+    }
+    return Promise.resolve();
+  }
+
+  function openSettings() {
+    const bd = shadow.querySelector(".vdl-modal-backdrop");
+    bd.innerHTML =
+      '<div class="vdl-modal">' +
+      '  <h3>Settings</h3>' +
+      '  <label class="vdl-field"><span>Ask where to save each file</span><input type="checkbox" class="vdl-check" data-s="saveAs"' + (settings.saveAs ? " checked" : "") + "></label>" +
+      '  <div class="vdl-field"><span>Filename from</span>' +
+      '    <select class="vdl-select" data-s="filenameStyle">' +
+      '      <option value="title"' + (settings.filenameStyle === "title" ? " selected" : "") + ">Page title</option>" +
+      '      <option value="url"' + (settings.filenameStyle === "url" ? " selected" : "") + ">URL</option>" +
+      "    </select>" +
+      "  </div>" +
+      '  <div class="vdl-modal-actions">' +
+      '    <button class="vdl-btn" data-sclose="1">Close</button>' +
+      "  </div>" +
+      "</div>";
+    bd.classList.add("open");
+    bd.querySelector('[data-s="saveAs"]').addEventListener("change", (e) => { settings.saveAs = e.target.checked; persist(); });
+    bd.querySelector('[data-s="filenameStyle"]').addEventListener("change", (e) => { settings.filenameStyle = e.target.value; persist(); });
+    bd.querySelector('[data-sclose="1"]').addEventListener("click", () => bd.classList.remove("open"));
+    bd.addEventListener("click", (e) => { if (e.target === bd) bd.classList.remove("open"); });
+  }
+
+  function persist() { sendBg({ type: "vdl:set-state", state: settings }); }
+
+  let toastTimer = null;
+  function toast(msg, isErr) {
+    const t = shadow && shadow.querySelector(".vdl-toast");
+    if (!t) return;
+    t.textContent = msg;
+    t.className = "vdl-toast on" + (isErr ? " err" : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { t.className = "vdl-toast"; }, 3200);
+  }
+
+  function wireDrag(panel, handle) {
+    let sx, sy, ox, oy, dragging = false;
+    handle.addEventListener("mousedown", (e) => {
+      dragging = true;
+      sx = e.clientX; sy = e.clientY;
+      const r = panel.getBoundingClientRect();
+      ox = r.left; oy = r.top;
+      e.preventDefault();
+    });
+    document.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      panel.style.left = ox + (e.clientX - sx) + "px";
+      panel.style.top = oy + (e.clientY - sy) + "px";
+      panel.style.right = "auto";
+    });
+    document.addEventListener("mouseup", () => { dragging = false; });
+  }
+
+  function togglePanel(force) {
+    ensureUi();
+    open = force == null ? !open : force;
+    const panel = shadow.querySelector(".vdl-root");
+    const handle = shadow.querySelector(".vdl-handle");
+    if (panel) panel.classList.toggle("open", open);
+    if (handle) handle.style.display = open ? "none" : "flex";
+    if (open) {
+      rescan();
+      startPoll();
+      sendBg({ type: "vdl:ensure-mse" });
+      setTimeout(() => {
+        let reported = false;
+        const done = (v) => { if (reported) return; reported = true; console.info("[VDL] capture hook (main-world) active =", v); };
+        const h = (ev) => { if (ev.data && ev.data.type === "vdl:mse-ping-back") done(true); };
+        window.addEventListener("message", h);
+        setTimeout(() => { window.removeEventListener("message", h); done(false); }, 400);
+        try { window.postMessage({ type: "vdl:mse-ping" }, "*"); } catch (e) { done(false); }
+      }, 250);
+    } else {
+      stopPoll();
+    }
+  }
+
+  function startPoll() {
+    stopPoll();
+    pollTimer = setInterval(() => { if (open) rescan(); }, 4000);
+  }
+  function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+
+  function init() {
+    sendBg({ type: "vdl:get-state" }).then((r) => { if (r && r.state) settings = Object.assign(settings, r.state); });
+    if (document.readyState === "complete") ensureUi();
+    else window.addEventListener("load", ensureUi);
+    const mo = new MutationObserver(() => { if (open) rescan(); });
+    mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "currentSrc"] });
+    document.addEventListener("click", () => {
+      if (!shadow) return;
+      shadow.querySelectorAll(".vdl-menu.open").forEach((m) => m.classList.remove("open"));
+    });
+    window.addEventListener("message", (e) => {
+      if (!e.data || e.source !== window) return;
+      if (e.data.type === "vdl:toggle") togglePanel();
+      else if (e.data.type === "vdl:net-url") addYtStreamUrl(e.data.url);
+    });
+  }
+
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg && msg.type === "vdl:toggle") {
+      togglePanel();
+      return true;
+    }
+    return false;
+  });
+
+  if (document.documentElement) init();
+  else document.addEventListener("DOMContentLoaded", init);
+})();
