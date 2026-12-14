@@ -95,3 +95,10 @@ If the list is empty, play the video for a few seconds, then open the panel — 
 Manifest V3 Chrome 擴充功能：`manifest.json`（宣告 MAIN world `main-hook.js` 與 `web_accessible_resources`）→ `mse-inject.js`（isolated world 注入主世界 hook）→ `main-hook.js`（MAIN world：hook `fetch`/`XHR` 攔截媒體請求、hook `SourceBuffer.appendBuffer` 攔截 MSE）→ `content.js`（偵測、解析 m3u8、AES-128 解密、Shadow DOM 暗色面板 UI）→ `background.js`（Service Worker：`chrome.downloads` 下載、代抓回 base64 繞 CORS、狀態儲存）。
 
 A Manifest V3 Chrome extension: `manifest.json` (declares the MAIN-world `main-hook.js` + `web_accessible_resources`) → `mse-inject.js` (injects the main-world hook from the isolated world) → `main-hook.js` (MAIN world: hooks `fetch`/`XHR` for media requests and `SourceBuffer.appendBuffer` for MSE) → `content.js` (detection, m3u8 parsing, AES-128 decrypt, dark Shadow-DOM panel) → `background.js` (Service Worker: `chrome.downloads`, CORS-proxy fetch as base64, state storage).
+
+## 工具 / Tools
+
+- `tools/yt-sig.mjs` — 依賴 yt-dlp/ejs solver，從 watch page 的 `signatureCipher`（如 itag=18）解出 `sig` 與 `n`，重組可下載的 URL。可驗證 `curl --range 0-1023` 回 206。
+- `tools/yt-sig.mjs` — Uses the yt-dlp/ejs solver to resolve a `signatureCipher` (e.g. itag=18) into a downloadable URL (verified with `curl --range 0-1023` returning 206).
+
+`yt-sig.mjs` usage: `node tools/yt-sig.mjs --html <watch.html> --player <base.js> --solver <yt.solver.core.js> --out tools/yt-sig-result.json`

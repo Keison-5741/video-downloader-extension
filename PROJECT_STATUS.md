@@ -143,3 +143,7 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
 - **Deciphering signatureCipher (ytdl-core style)**: 2026 signatures use HMAC, markers are dead → abandoned (switched to network interception).
 - **S-ABR manifest parsing**: private Umpire binary protocol, high blind-implementation risk → abandoned (switched to network interception).
 - `content.css` fetched via fetch / `querySelector` through shadow DOM / isolated-world `SourceBuffer` patching → all fixed previously.
+
+## Tooling
+- `tools/yt-sig.mjs`: uses the yt-dlp/ejs solver to resolve a `signatureCipher` (e.g. itag=18) into a downloadable URL (curl Range verified 206). Requires `--player`, `--solver`, and the `meriyah`/`astring` deps in the environment.
+
