@@ -42,8 +42,42 @@ async function fetchAsBase64(url) {
   };
 }
 
+const DIAG_KEY = "vdl:diag";
+const DIAG_MAX = 300;
+let diagLines = null;
+function diagLoad() {
+  return new Promise((resolve) => {
+    if (diagLines) return resolve(diagLines);
+    chrome.storage.local.get(DIAG_KEY, (res) => {
+      diagLines = (res && res[DIAG_KEY]) || [];
+      resolve(diagLines);
+    });
+  });
+}
+async function diagAdd(line) {
+  const arr = await diagLoad();
+  arr.push(line);
+  if (arr.length > DIAG_MAX) arr.splice(0, arr.length - DIAG_MAX);
+  chrome.storage.local.set({ [DIAG_KEY]: arr });
+}
+function redactUrlText(u) {
+  return String(u || "").replace(/([?&][^=&\s]+)=[^&\s]*/g, "$1=…");
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg.type !== "string") return false;
+
+  if (msg.type === "vdl:diag") {
+    const r = msg.rec || {};
+    const data = r.data ? JSON.stringify(r.data) : "";
+    diagAdd((r.t || new Date().toISOString()) + " " + (r.event || "?") + " " + redactUrlText(r.page || "") + " " + redactUrlText(data));
+    return false;
+  }
+
+  if (msg.type === "vdl:diag-get") {
+    diagLoad().then((arr) => sendResponse({ ok: true, lines: arr.slice() }));
+    return true;
+  }
 
   if (msg.type === "vdl:ensure-mse") {
     ensureMainHook();
@@ -79,8 +113,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           saveAs: !!msg.saveAs || s.saveAs,
           conflictAction: "uniquify"
         });
+        diagAdd(new Date().toISOString() + " bg-download-ok id=" + id + " " + redactUrlText(msg.url || ""));
         sendResponse({ ok: true, id });
       } catch (e) {
+        diagAdd(new Date().toISOString() + " bg-download-failed " + String(e && e.message || e) + " " + redactUrlText(msg.url || ""));
         sendResponse({ ok: false, error: String(e && e.message || e) });
       }
     })();
@@ -100,6 +136,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   return false;
+});
+
+chrome.downloads.onChanged.addListener((d) => {
+  try {
+    const st = d.state && d.state.current;
+    const err = d.error && d.error.current;
+    if (st === "complete" || st === "interrupted" || err) {
+      diagAdd(new Date().toISOString() + " bg-download-changed id=" + d.id + " state=" + (st || "") + " err=" + (err || ""));
+    }
+  } catch (e) {}
 });
 
 chrome.action.onClicked.addListener(async (tab) => {

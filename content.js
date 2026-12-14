@@ -83,6 +83,48 @@
   let pollTimer = null;
   let open = false;
 
+  // ---- diagnostics: hidden log (auto-redacts signed query values) ----
+  function redactUrl(u) {
+    try {
+      const x = new URL(u);
+      const keys = [];
+      x.searchParams.forEach((v, k) => keys.push(k));
+      keys.forEach((k) => x.searchParams.set(k, "…"));
+      return x.origin + x.pathname + (keys.length ? "?(redacted)" : "");
+    } catch (e) {
+      return String(u).replace(/[?&][^=&]+=[^&]*/g, (m) => m.replace(/=.*$/, "=…"));
+    }
+  }
+  function diag(event, data) {
+    try {
+      const rec = { t: new Date().toISOString(), event, page: location.href.split(/[?#]/)[0], data: data || null };
+      console.info("[VDL-DIAG]", event, JSON.stringify(data || {}));
+      try { chrome.runtime.sendMessage({ type: "vdl:diag", rec }); } catch (e) {}
+    } catch (e) {}
+  }
+  function diagText() {
+    return [
+      "Video Downloader diagnostics",
+      "exported: " + new Date().toISOString(),
+      "page: " + location.href.split(/[?#]/)[0],
+      "userAgent: " + navigator.userAgent,
+      "items: " + items.map((i) => [i.tag || i.kind || "?", i.ytStream ? "YT" : "", i.segGroup ? "SEGx" + (i.segCount || 0) : "", i.title].filter(Boolean).join(" ")).join(" | ")
+    ].join("\n");
+  }
+  function exportDiag(copyOnly) {
+    sendBg({ type: "vdl:diag-get" }).then((r) => {
+      const stored = (r && r.lines) || [];
+      const text = diagText() + "\n\n--- stored log (" + stored.length + ") ---\n" + stored.join("\n");
+      if (copyOnly) {
+        if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => toast("診斷 Log 已複製，貼回給我即可"), () => toast("複製失敗，請用匯出 .txt", true));
+        else toast("此瀏覽器不支援複製，請用匯出 .txt", true);
+      } else {
+        saveBlob(new Blob([text], { type: "text/plain" }), "vdl-diagnostics-" + Date.now() + ".txt");
+        toast("已匯出 vdl-diagnostics-*.txt，貼回來給我");
+      }
+    });
+  }
+
   function sendBg(msg) {
     return new Promise((resolve) => {
       try {
@@ -321,6 +363,7 @@
   function addYtStreamUrl(base) {
     if (!base || ytStreamSeen[base]) return;
     ytStreamSeen[base] = true;
+    diag("yt-stream-capture", { url: redactUrl(base) });
     let kind = "mp4", tag = "STREAM", label = "Stream";
     try {
       const qi = base.indexOf("?");
@@ -368,6 +411,7 @@
   function addCapturedUrl(url) {
     if (!url || netUrlSeen[url]) return;
     netUrlSeen[url] = true;
+    diag("net-capture", { url: redactUrl(url), kind: guessKind(url) });
     const kind = guessKind(url);
     if (kind === "hls") {
       makeItem(url, null, "network");
@@ -608,7 +652,9 @@
   }
 
   async function downloadMse(item) {
+    diag("mse-download-start", { kind: item.kind, title: item.title });
     let res = await requestMse();
+    diag("mse-result", { stats: res && res.stats ? res.stats : null, buffers: res && res.buffers ? res.buffers.length : 0 });
     let stats = res && res.stats ? res.stats : null;
     if (!stats) {
       // hook 可能是外掛更新後才註冊：請 background 重註冊並重試一次，再提示。
@@ -639,6 +685,7 @@
 
   // 不管緩衝：segment 群組直接依起始編號往後補抓到 404 為止；若有對應 .m3u8 優先以清單整片下載。
   async function downloadSegmentsFull(item, onProgress) {
+    diag("segments-full-start", { segGroup: item.segGroup ? redactUrl(item.segGroup) : null, segCount: item.segCount || 0, sample: redactUrl(item.sampleUrl || item.url || "") });
     const sample = item.sampleUrl || item.url;
     const isTs = /\.ts(\?|#|$)/i.test(sample);
     const ext = isTs ? "ts" : "mp4";
@@ -684,6 +731,7 @@
 
   function startDownload(item) {
     const k = item.kind;
+    diag("download-click", { kind: k, tag: item.tag || null, ytStream: !!item.ytStream, segGroup: !!item.segGroup, url: redactUrl(item.url || "") });
     if (item.segGroup) {
       const btn = item._btn; const prog = item._prog;
       if (btn) btn.disabled = true;
@@ -691,9 +739,10 @@
       downloadSegmentsFull(item, (cur, tot) => {
         if (prog) prog.firstElementChild.style.width = Math.min(100, Math.round((cur / Math.max(tot, cur)) * 100)) + "%";
       }).then((r) => {
+        diag("segments-saved", { file: buildFilename(item, r.ext), bytes: r.blob.size });
         saveBlob(r.blob, buildFilename(item, r.ext));
         toast("已下載整片（依清單/編號補齊） " + buildFilename(item, r.ext));
-      }).catch((e) => toast("整片下載失敗：" + e.message + "（若路徑非數字編號，請改用 HLS 清單項目）", true))
+      }).catch((e) => { diag("segments-failed", { error: e.message }); toast("整片下載失敗：" + e.message + "（若路徑非數字編號，請改用 HLS 清單項目）", true); })
         .finally(() => {
           if (btn) btn.disabled = false;
           if (prog) { prog.classList.remove("on"); if (prog.firstElementChild) prog.firstElementChild.style.width = "0%"; }
@@ -724,9 +773,10 @@
       downloadHls(item, item.quality, (cur, tot) => {
         if (prog) prog.firstElementChild.style.width = Math.round((cur / tot) * 100) + "%";
       }).then((r) => {
+        diag("hls-saved", { file: buildFilename(item, r.ext), bytes: r.blob.size });
         saveBlob(r.blob, buildFilename(item, r.ext));
         toast("Saved " + buildFilename(item, r.ext));
-      }).catch((e) => toast("Download failed: " + e.message, true)).finally(() => {
+      }).catch((e) => { diag("hls-failed", { error: e.message }); toast("Download failed: " + e.message, true); }).finally(() => {
         if (btn) btn.disabled = false;
         if (prog) { prog.classList.remove("on"); if (prog.firstElementChild) prog.firstElementChild.style.width = "0%"; }
       });
@@ -740,10 +790,11 @@
       filename: settings.filenameStyle === "url" ? undefined : baseName(item),
       ext,
       saveAs: settings.saveAs
-    }).then((r) => {
-      if (r.ok) toast("Download started");
-      else toast("Download failed: " + r.error, true);
-    });
+      }).then((r) => {
+        diag("download-url-result", { ok: r.ok, id: r.id || null, error: r.error || null });
+        if (r.ok) toast("Download started");
+        else toast("Download failed: " + r.error, true);
+      });
   }
 
   // ---------- UI ----------
@@ -780,6 +831,7 @@
       '  <span class="vdl-spacer"></span>' +
       '  <button class="vdl-iconbtn" data-act="help" title="Help">&#63;</button>' +
       '  <button class="vdl-iconbtn" data-act="pin" title="Pin/Unpin">&#128204;</button>' +
+      '  <button class="vdl-iconbtn" data-act="diag" title="匯出診斷 Log (Export diagnostics)">&#128300;</button>' +
       '</div>';
 
     scrollEl = rootEl.querySelector(".vdl-scroll");
@@ -795,6 +847,7 @@
       else if (act === "force") { rescan(); toast("Re-scanned page"); }
       else if (act === "report") { toast("Thanks for the report."); }
       else if (act === "pin") { pinned = !pinned; t.style.background = pinned ? "#2f6df6" : ""; if (pinned) keepAbove(); }
+      else if (act === "diag") { exportDiag(false); }
     });
 
     wireDrag(rootEl, rootEl.querySelector(".vdl-drag"));
