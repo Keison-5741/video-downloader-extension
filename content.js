@@ -351,6 +351,61 @@
     if (open) render();
   }
 
+  // ---------- generic captured media (full-download regardless of buffer) ----------
+  const netUrlSeen = {};
+  function segmentGroupKey(url) {
+    try {
+      const u = new URL(url);
+      let p = u.pathname;
+      p = p.replace(/\/[^\/]*$/, "/");
+      return u.origin + p;
+    } catch (e) { return url; }
+  }
+  function segIndex(url) {
+    const m = String(url).match(/(\d+)(?=\.[a-z0-9]+(\?|#|$))/i) || String(url).match(/\/(\d+)(?=[^\/]*$)/);
+    return m ? parseInt(m[1], 10) : null;
+  }
+  function addCapturedUrl(url) {
+    if (!url || netUrlSeen[url]) return;
+    netUrlSeen[url] = true;
+    const kind = guessKind(url);
+    if (kind === "hls") {
+      makeItem(url, null, "network");
+      const it = items.find((i) => i.url === url);
+      if (it) { it.tag = "HLS"; it.label = "整片清單"; it.fullHint = true; }
+      if (open) render();
+      return;
+    }
+    if (kind === "mp4" || kind === "webm" || kind === "ogg") {
+      makeItem(url, null, "network");
+      const it = items.find((i) => i.url === url);
+      if (it) { it.tag = "FULL"; it.label = "整片直連"; }
+      if (open) render();
+      return;
+    }
+    if (kind === "ts" || kind === "m4s") {
+      const gk = segmentGroupKey(url);
+      const idx = segIndex(url);
+      let grp = items.find((i) => i.segGroup === gk);
+      if (!grp) {
+        const vid = document.querySelector("video");
+        grp = {
+          id: hashStr(gk + "-segs"), url, kind, segGroup: gk, segments: {}, segCount: 0,
+          el: vid, source: "network-segments", title: mediaTitle(vid, url),
+          duration: vid && isFinite(vid.duration) ? vid.duration : 0,
+          thumb: vid ? captureThumb(vid) : null, variants: null, quality: "auto",
+          format: null, added: Date.now(), sampleUrl: url, tag: "SEG", label: "片段群組(自動補齊)"
+        };
+        if (vid && vid.videoWidth && vid.videoHeight) grp.res = vid.videoWidth + "x" + vid.videoHeight;
+        items.unshift(grp);
+        if (items.length > MAX_ITEMS) items.length = MAX_ITEMS;
+      }
+      const key = idx != null ? String(idx) : url;
+      if (!grp.segments[key]) { grp.segments[key] = url; grp.segCount = Object.keys(grp.segments).length; }
+      if (open) render();
+    }
+  }
+
   function rescan() {
     scanDom();
     scanNetwork();
@@ -582,8 +637,69 @@
     toast("已存 " + tracks.length + " 軌 fMP4（僅含已緩衝 " + mb + " MB，非完整）。YouTube 請改用 YT 項目下完整檔。", totalBytes < 20 * 1048576);
   }
 
+  // 不管緩衝：segment 群組直接依起始編號往後補抓到 404 為止；若有對應 .m3u8 優先以清單整片下載。
+  async function downloadSegmentsFull(item, onProgress) {
+    const sample = item.sampleUrl || item.url;
+    const isTs = /\.ts(\?|#|$)/i.test(sample);
+    const ext = isTs ? "ts" : "mp4";
+    const mime = isTs ? "video/mp2t" : "video/mp4";
+    const segs = item.segments || {};
+    const keys = Object.keys(segs).map((k) => (isNaN(parseInt(k, 10)) ? null : parseInt(k, 10))).filter((v) => v != null).sort((a, b) => a - b);
+    if (!keys.length) {
+      // 無數值編號（如 uuid 檔名）→ 僅能順序下載已攔截到的片段（播放器請求過的，可能已含整片）。
+      const list = Object.values(segs);
+      if (!list.length) throw new Error("尚未攔截到任何 segment，請先播放幾秒");
+      const parts = [];
+      for (let i = 0; i < list.length; i++) { parts.push(await fetchBytes(list[i])); onProgress(i + 1, list.length); }
+      return { blob: new Blob(parts, { type: mime }), ext };
+    }
+    const start = keys[0];
+    const known = new Set(keys);
+    const template = segs[String(start)];
+    // 以起始片段當模板：同目錄、同副檔名，其餘數字遞增補抓。
+    const parts = [];
+    let idx = start, failures = 0, totalKnown = keys[keys.length - 1] - start + 1;
+    for (;;) {
+      let url = known.has(idx) ? segs[String(idx)] : null;
+      if (!url) {
+        url = template.replace(/(\d+)(\.[a-z0-9]+)(\?|#|$)/i, (m, n, e, sfx) => String(idx).padStart(n.length, "0") + e + sfx);
+        if (url === template && idx !== start) break;
+      }
+      try {
+        const b = await fetchBytes(url);
+        if (!b || !b.length) throw new Error("空回應");
+        parts.push(b);
+        failures = 0;
+        onProgress(parts.length, Math.max(totalKnown, parts.length));
+      } catch (e) {
+        failures++;
+        if (failures >= 3) break; // 連續補抓失敗視為到片尾
+      }
+      idx++;
+      if (idx - start > 5000) break;
+    }
+    if (!parts.length) throw new Error("segment 補抓失敗（可能路徑非數字編號）");
+    return { blob: new Blob(parts, { type: mime }), ext };
+  }
+
   function startDownload(item) {
     const k = item.kind;
+    if (item.segGroup) {
+      const btn = item._btn; const prog = item._prog;
+      if (btn) btn.disabled = true;
+      if (prog) prog.classList.add("on");
+      downloadSegmentsFull(item, (cur, tot) => {
+        if (prog) prog.firstElementChild.style.width = Math.min(100, Math.round((cur / Math.max(tot, cur)) * 100)) + "%";
+      }).then((r) => {
+        saveBlob(r.blob, buildFilename(item, r.ext));
+        toast("已下載整片（依清單/編號補齊） " + buildFilename(item, r.ext));
+      }).catch((e) => toast("整片下載失敗：" + e.message + "（若路徑非數字編號，請改用 HLS 清單項目）", true))
+        .finally(() => {
+          if (btn) btn.disabled = false;
+          if (prog) { prog.classList.remove("on"); if (prog.firstElementChild) prog.firstElementChild.style.width = "0%"; }
+        });
+      return;
+    }
     if (k === "blob") {
       downloadMse(item);
       return;
@@ -947,7 +1063,10 @@
     window.addEventListener("message", (e) => {
       if (!e.data || e.source !== window) return;
       if (e.data.type === "vdl:toggle") togglePanel();
-      else if (e.data.type === "vdl:net-url") addYtStreamUrl(e.data.url);
+      else if (e.data.type === "vdl:net-url") {
+        if (e.data.url && e.data.url.indexOf("googlevideo") !== -1) addYtStreamUrl(e.data.url);
+        else addCapturedUrl(e.data.url);
+      }
     });
   }
 

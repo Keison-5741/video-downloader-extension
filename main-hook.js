@@ -73,15 +73,18 @@
     });
   }
 
-  // ---- capture signed stream urls (YouTube videoplayback) for full download ----
+  // ---- capture signed stream urls (YouTube videoplayback) + generic media/segment requests ----
   if (!window.__VDL_NET_HOOKED__) {
     window.__VDL_NET_HOOKED__ = true;
     var netSeen = {};
     function emitNet(u) {
       try {
-        if (!u || u.indexOf("videoplayback") === -1) return;
-        if (u.indexOf("googlevideo") === -1) return;
-        if (u.indexOf("range=") === -1) return;
+        if (!u || typeof u !== "string" || u.indexOf("://") === -1) return;
+        var isYt = u.indexOf("videoplayback") !== -1 && u.indexOf("googlevideo") !== -1;
+        var path = u.split(/[?#]/)[0].toLowerCase();
+        var isMedia = /\.(m3u8|mpd|ts|m4s|mp4|m4v|webm|mov)(\.|$)/.test(path) || path.endsWith(".m3u8") || path.endsWith(".mpd");
+        if (!isYt && !isMedia) return;
+        if (isYt && u.indexOf("range=") === -1) return;
         var base = u.replace(/[?&]range=[^&]*/, "");
         if (netSeen[base]) return;
         netSeen[base] = true;
