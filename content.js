@@ -77,6 +77,12 @@
 .vdl-progress > i { display: block; height: 100%; width: 0%; background: var(--vdl-accent); transition: width 0.2s; }
 .vdl-progress-label { display: none; font-size: 11px; color: var(--vdl-sub); padding: 0 12px 10px; }
 .vdl-progress-label.on { display: block; }
+.vdl-progress-row { display: none; align-items: center; gap: 8px; padding: 0 12px 12px; }
+.vdl-progress-row.on { display: flex; }
+.vdl-progress-row .vdl-progress { flex: 1; margin: 0; }
+.vdl-progress-row .vdl-progress-label { padding: 0; flex: 0 0 auto; }
+.vdl-cancel { background: var(--vdl-raise); color: var(--vdl-text); border: 1px solid var(--vdl-border); border-radius: 8px; padding: 4px 10px; font-size: 12px; cursor: pointer; flex: 0 0 auto; }
+.vdl-cancel:hover { background: #b23b4b; border-color: #b23b4b; color: #fff; }
 .vdl-help { background: var(--vdl-card); border: 1px solid var(--vdl-border); border-radius: 12px; padding: 14px; position: relative; }
 .vdl-help h4 { margin: 0 0 6px; font-size: 14px; }
 .vdl-help p { margin: 0 0 12px; color: var(--vdl-sub); font-size: 13px; }
@@ -647,7 +653,15 @@
     return out;
   }
 
-  async function downloadHls(item, quality, onProgress) {
+  function throwIfAborted(signal) {
+    if (signal && signal.aborted) {
+      const e = new Error("已取消下載");
+      e.name = "AbortError";
+      throw e;
+    }
+  }
+
+  async function downloadHls(item, quality, onProgress, signal) {
     const playlist = await loadHls(item, quality);
     diag("hls-loaded", { url: redactUrl(item.url), isMaster: playlist.isMaster, segments: playlist.segments.length, mediaSeq: playlist.mediaSeq || 0, keyMethod: playlist.key ? playlist.key.method : null, hasIv: !!(playlist.key && playlist.key.iv) });
     if (!playlist.segments.length) throw new Error("no segments found");
@@ -694,6 +708,7 @@
       if (writer) {
         // Sequential fetch+write keeps playlist order on disk.
         for (let i = 0; i < n; i++) {
+          throwIfAborted(signal);
           const seg = segs[i];
           let bytes = await fetchBytes(seg.uri);
           const k = await getKey(seg);
@@ -709,6 +724,7 @@
         return { blob: null, ext, mime, bytes: totalBytes, streamed: true };
       }
       await mapPool(segs, 4, async (seg, i) => {
+        throwIfAborted(signal);
         let bytes = await fetchBytes(seg.uri);
         const k = await getKey(seg);
         if (k) bytes = await aesDecrypt(bytes, k.key, k.iv);
@@ -839,7 +855,7 @@
   }
 
   // 不管緩衝：segment 群組直接依起始編號往後補抓到 404 為止；若有對應 .m3u8 優先以清單整片下載。
-  async function downloadSegmentsFull(item, onProgress) {
+  async function downloadSegmentsFull(item, onProgress, signal) {
     diag("segments-full-start", { segGroup: item.segGroup ? redactUrl(item.segGroup) : null, segCount: item.segCount || 0, sample: redactUrl(item.sampleUrl || item.url || "") });
     const sample = item.sampleUrl || item.url;
     const isTs = /\.ts(\?|#|$)/i.test(sample);
@@ -852,7 +868,7 @@
       const list = Object.values(segs);
       if (!list.length) throw new Error("尚未攔截到任何 segment，請先播放幾秒");
       const parts = [];
-      for (let i = 0; i < list.length; i++) { parts.push(await fetchBytes(list[i])); onProgress(i + 1, list.length); }
+      for (let i = 0; i < list.length; i++) { throwIfAborted(signal); parts.push(await fetchBytes(list[i])); onProgress(i + 1, list.length); }
       return { blob: new Blob(parts, { type: mime }), ext };
     }
     const start = keys[0];
@@ -862,6 +878,7 @@
     const parts = [];
     let idx = start, failures = 0, totalKnown = keys[keys.length - 1] - start + 1;
     for (;;) {
+      throwIfAborted(signal);
       let url = known.has(idx) ? segs[String(idx)] : null;
       if (!url) {
         url = template.replace(/(\d+)(\.[a-z0-9]+)(\?|#|$)/i, (m, n, e, sfx) => String(idx).padStart(n.length, "0") + e + sfx);
@@ -906,7 +923,20 @@
         if (mf) mf.style.width = pct + "%";
       }
       if (m._progLabel) { m._progLabel.classList.add("on"); m._progLabel.textContent = text || ""; }
+    if (m._progRow) m._progRow.classList.add("on");
     }
+    if (item._progRow) item._progRow.classList.add("on");
+  }
+  function cancelDownload(item) {
+    const target = item._mirrorTo ? item._mirrorTo : item;
+    if (target._abort) target._abort.abort();
+    else if (item._abort) item._abort.abort();
+    diag("download-cancel-requested", { kind: target.kind });
+  }
+  function showProgressRow(item) {
+    item._downloading = true;
+    if (item._progRow) item._progRow.classList.add("on");
+    if (item._mirrorTo && item._mirrorTo._progRow) item._mirrorTo._progRow.classList.add("on");
   }
   function clearProgress(item) {
     if (item._mirrorTo) {
@@ -914,8 +944,10 @@
       m._downloading = false; m._alsoDownloading = false; m._progressPct = 0; m._progressText = "";
       if (m._prog) { m._prog.classList.remove("on"); const mf = m._prog.firstElementChild; if (mf) mf.style.width = "0%"; }
       if (m._progLabel) { m._progLabel.classList.remove("on"); m._progLabel.textContent = ""; }
+      if (m._progRow) m._progRow.classList.remove("on");
       item._mirrorTo = null;
     }
+    if (item._progRow) item._progRow.classList.remove("on");
     item._downloading = false;
     item._progressPct = 0;
     item._progressText = "";
@@ -954,16 +986,18 @@
     if (item.segGroup) {
       if (item._btn) item._btn.disabled = true;
       item._downloading = true;
+      const ac = new AbortController();
+      item._abort = ac;
       setProgress(item, 0, "下載中 0%");
       downloadSegmentsFull(item, (cur, tot) => {
         const pct = Math.min(100, Math.round((cur / Math.max(tot, cur)) * 100));
         setProgress(item, pct, "下載中 " + pct + "%（" + cur + "/" + tot + " 段）");
-      }).then((r) => {
+      }, ac.signal).then((r) => {
         diag("segments-saved", { file: buildFilename(item, r.ext), bytes: r.blob.size });
         saveBlob(r.blob, buildFilename(item, r.ext));
         toast("已下載整片（依清單/編號補齊） " + buildFilename(item, r.ext));
-      }).catch((e) => { diag("segments-failed", { error: e.message }); toast("整片下載失敗：" + e.message + "（若路徑非數字編號，請改用 HLS 清單項目）", true); })
-        .finally(() => { clearProgress(item); });
+      }).catch((e) => { diag("segments-failed", { error: e.message }); toast(e.name === "AbortError" ? "已取消下載" : "整片下載失敗：" + e.message + "（若路徑非數字編號，請改用 HLS 清單項目）", e.name !== "AbortError"); })
+        .finally(() => { clearProgress(item); item._abort = null; });
       return;
     }
     if (k === "blob") {
@@ -985,16 +1019,19 @@
       }
       if (item._btn) item._btn.disabled = true;
       item._downloading = true;
+      const ac = new AbortController();
+      item._abort = ac;
       setProgress(item, 0, "下載中 0%");
       downloadHls(item, item.quality, (cur, tot) => {
         const pct = Math.round((cur / tot) * 100);
         setProgress(item, pct, "下載中 " + pct + "%（" + cur + "/" + tot + " 段）");
-      }).then((r) => {
+      }, ac.signal).then((r) => {
         diag("hls-saved", { file: buildFilename(item, r.ext), bytes: r.bytes || (r.blob && r.blob.size), streamed: !!r.streamed });
         if (!r.streamed && r.blob) saveBlob(r.blob, buildFilename(item, r.ext));
         toast("已下載整片 " + buildFilename(item, r.ext) + "（" + ((r.bytes || 0) / 1048576).toFixed(1) + " MB）");
-      }).catch((e) => { diag("hls-failed", { error: e.message }); toast("Download failed: " + e.message, true); }).finally(() => {
+      }).catch((e) => { diag("hls-failed", { error: e.message }); toast(e.name === "AbortError" ? "已取消下載" : "Download failed: " + e.message, e.name !== "AbortError"); }).finally(() => {
         clearProgress(item);
+        item._abort = null;
       });
       return;
     }
@@ -1168,8 +1205,11 @@
       "      </div>" +
       "    </div>" +
       "  </div>" +
-      '  <div class="vdl-progress"><i></i></div>' +
-      '  <div class="vdl-progress-label"></div>' +
+      '  <div class="vdl-progress-row">' +
+      '    <div class="vdl-progress"><i></i></div>' +
+      '    <div class="vdl-progress-label"></div>' +
+      '    <button class="vdl-cancel" data-c="cancel">&#10005; 取消</button>' +
+      '  </div>' +
       "</div>"
     );
   }
@@ -1184,8 +1224,15 @@
     it._btn = card.querySelector('[data-c="download"]');
     it._prog = card.querySelector(".vdl-progress");
     it._progLabel = card.querySelector(".vdl-progress-label");
+    it._progRow = card.querySelector(".vdl-progress-row");
+    const cancelBtn = card.querySelector('[data-c="cancel"]');
+    if (cancelBtn && !cancelBtn._wired) {
+      cancelBtn._wired = true;
+      cancelBtn.addEventListener("click", (e) => { e.stopPropagation(); cancelDownload(it); });
+    }
     if (it._downloading) {
       it._btn.disabled = true;
+      if (it._progRow) it._progRow.classList.add("on");
       if (it._prog) { it._prog.classList.add("on"); const f = it._prog.firstElementChild; if (f) f.style.width = (it._progressPct || 0) + "%"; }
       if (it._progLabel) { it._progLabel.classList.add("on"); it._progLabel.textContent = it._progressText || ""; }
     }
