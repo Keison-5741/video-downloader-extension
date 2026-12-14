@@ -965,7 +965,6 @@
     push(activeAbort);
     let aborted = 0;
     controllers.forEach((c) => { try { c.abort(); aborted++; } catch (e) {} });
-    if (item) item._cancelRequested = true;
     diag("download-cancel-requested", { kind: item && item.kind, global: !!activeAbort, aborted });
     toast(aborted ? "正在取消下載…" : "找不到正在進行的下載（可能已完成）", !aborted);
   }
@@ -1011,6 +1010,13 @@
         hls._mirrorTo = item;
         item._downloading = true;
         item._alsoDownloading = true;
+        // Create the AbortController now (before the HLS card's own
+        // startDownload runs) so cancelling during the playlist fetch
+        // already aborts.
+        const ac = new AbortController();
+        item._abort = ac;
+        if (!hls._abort) hls._abort = ac;
+        activeAbort = ac;
         setProgress(item, 0, "下載中 0%（經 HLS 清單整片下載）");
         if (hls._btn) hls._btn.click();
         else startDownload(hls);
@@ -1070,7 +1076,10 @@
       }
       if (item._btn) item._btn.disabled = true;
       item._downloading = true;
-      const ac = new AbortController();
+      // Reuse the controller created by the routing branch when this HLS
+      // download came from a mirror card, so a cancel clicked during the
+      // playlist fetch already received the signal.
+      const ac = item._abort || new AbortController();
       item._abort = ac;
       activeAbort = ac;
       setProgress(item, 0, "下載中 0%");
@@ -1084,6 +1093,7 @@
       }).catch((e) => { diag("hls-failed", { error: e.message }); toast(e.name === "AbortError" ? "已取消下載" : "Download failed: " + e.message, e.name !== "AbortError"); }).finally(() => {
         clearProgress(item);
         item._abort = null;
+        if (item._mirrorTo && item._mirrorTo._abort === ac) item._mirrorTo._abort = null;
         if (activeAbort === ac) activeAbort = null;
       });
       return;
