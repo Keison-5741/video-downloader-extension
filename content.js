@@ -1186,6 +1186,11 @@
       fetchYtStreamBytes(item.url, ac.signal).then((b) => {
         throwIfAborted(ac.signal);
         if (!b || !b.length) throw new Error("空回應（可能已過期，重新播放幾秒再試）");
+        if (b.length < 1024) {
+          let sample = "";
+          try { sample = new TextDecoder().decode(b.subarray(0, Math.min(64, b.length))); } catch (e) {}
+          throw new Error("回應太小（" + b.length + " bytes，可能已過期）: " + sample.replace(/[^\x20-\x7e]/g, "·"));
+        }
         diag("yt-stream-downloaded", { bytes: b.length, ext, file: buildFilename(item, ext) });
         setProgress(item, 100, "下載中 100%");
         // base64 data URL (small enough for a single message; large files
@@ -1260,6 +1265,7 @@
       '  <button class="vdl-iconbtn" data-act="history" title="History">&#128339;</button>' +
       '  <button class="vdl-iconbtn" data-act="clear" title="Clear list">&#128465;</button>' +
       '  <span class="vdl-spacer"></span>' +
+      '  <button class="vdl-iconbtn" data-act="diag-reset" title="清除診斷 Log (Clear diagnostics)">&#128165;</button>' +
       '  <button class="vdl-iconbtn" data-act="help" title="Help">&#63;</button>' +
       '  <button class="vdl-iconbtn" data-act="pin" title="Pin/Unpin">&#128204;</button>' +
       '  <button class="vdl-iconbtn" data-act="diag" title="匯出診斷 Log (Export diagnostics)">&#128300;</button>' +
@@ -1279,6 +1285,9 @@
       else if (act === "report") { toast("Thanks for the report."); }
       else if (act === "pin") { pinned = !pinned; t.style.background = pinned ? "#2f6df6" : ""; if (pinned) keepAbove(); }
       else if (act === "diag") { exportDiag(false); }
+      else if (act === "diag-reset") {
+        sendBg({ type: "vdl:diag-reset" }).then(() => toast("診斷 Log 已清除"));
+      }
     });
 
     wireDrag(rootEl, rootEl.querySelector(".vdl-drag"));

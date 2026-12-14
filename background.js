@@ -106,6 +106,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "vdl:diag-reset") {
+    diagLines = [];
+    chrome.storage.local.set({ [DIAG_KEY]: [] });
+    sendResponse({ ok: true, lines: [] });
+    return true;
+  }
+
   if (msg.type === "vdl:ensure-mse") {
     ensureMainHook();
     sendResponse({ ok: true });
