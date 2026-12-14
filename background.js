@@ -125,6 +125,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "vdl:hls-download") {
+    (async () => {
+      try {
+        const s = await new Promise((r) => getState(r));
+        const filename = sanitizeFilename(msg.filename || "download", "download") + "." + (msg.ext || "ts");
+        // Stream segments in playlist order into one part-file via OPFS-like
+        // sequential fetch+append is not available in SW; instead download
+        // each segment as part and let content merge — here we fetch the
+        // whole playlist server-side and return a single data URL is too
+        // large, so fall through: content handles merging. This handler
+        // exists as a progress/heartbeat sink.
+        diagAdd(new Date().toISOString() + " bg-hls-start file=" + filename + " segs=" + (msg.segments || 0) + " " + redactUrlText(msg.url || ""));
+        sendResponse({ ok: true, filename });
+      } catch (e) {
+        sendResponse({ ok: false, error: String(e && e.message || e) });
+      }
+    })();
+    return true;
+  }
+
   if (msg.type === "vdl:fetch-url") {
     (async () => {
       try {

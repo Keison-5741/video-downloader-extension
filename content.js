@@ -569,22 +569,58 @@
 
     const segs = playlist.segments;
     const n = segs.length;
+    // Stream to disk when available (avoids holding the whole file + base64
+    // round-trips in memory); otherwise accumulate parts in order.
+    let fileHandle = null, writer = null, totalBytes = 0;
+    try {
+      if (window.showSaveFilePicker) {
+        fileHandle = await window.showSaveFilePicker({ suggestedName: (item.title || "video").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 120) + "." + ext });
+        writer = await fileHandle.createWritable();
+        diag("hls-file-writer", { ok: true });
+      }
+    } catch (e) {
+      diag("hls-file-writer", { ok: false, error: String(e && e.message || e) });
+      fileHandle = null; writer = null;
+    }
     const segParts = new Array(n);
     let doneCount = 0;
-    await mapPool(segs, 4, async (seg, i) => {
-      let bytes = await fetchBytes(seg.uri);
-      const k = await getKey(seg);
-      if (k) bytes = await aesDecrypt(bytes, k.key, k.iv);
-      segParts[i] = bytes;
-      onProgress(++doneCount, n);
-    });
+    try {
+      if (writer) {
+        // Sequential fetch+write keeps playlist order on disk.
+        for (let i = 0; i < n; i++) {
+          const seg = segs[i];
+          let bytes = await fetchBytes(seg.uri);
+          const k = await getKey(seg);
+          if (k) bytes = await aesDecrypt(bytes, k.key, k.iv);
+          await writer.write(bytes);
+          totalBytes += bytes.byteLength;
+          onProgress(++doneCount, n);
+          if (doneCount % 100 === 0) diag("hls-progress", { done: doneCount, total: n, bytes: totalBytes });
+        }
+        await writer.close();
+        diag("hls-stream-saved", { segments: n, bytes: totalBytes, ext });
+        return { blob: null, ext, mime, bytes: totalBytes, streamed: true };
+      }
+      await mapPool(segs, 4, async (seg, i) => {
+        let bytes = await fetchBytes(seg.uri);
+        const k = await getKey(seg);
+        if (k) bytes = await aesDecrypt(bytes, k.key, k.iv);
+        segParts[i] = bytes;
+        totalBytes += bytes.byteLength;
+        onProgress(++doneCount, n);
+        if (doneCount % 100 === 0) diag("hls-progress", { done: doneCount, total: n, bytes: totalBytes });
+      });
+    } catch (e) {
+      if (writer) { try { await writer.abort(); } catch (_) {} }
+      throw e;
+    }
     for (let i = 0; i < n; i++) {
       if (!segParts[i]) throw new Error("segment " + (i + 1) + " / " + n + " 下載失敗");
       parts.push(segParts[i]);
     }
-
     const blob = new Blob(parts, { type: mime });
-    return { blob, ext, mime };
+    diag("hls-blob-ready", { segments: n, bytes: blob.size });
+    return { blob, ext, mime, bytes: blob.size };
   }
 
   async function mapPool(list, limit, fn) {
@@ -794,9 +830,9 @@
       downloadHls(item, item.quality, (cur, tot) => {
         if (prog) prog.firstElementChild.style.width = Math.round((cur / tot) * 100) + "%";
       }).then((r) => {
-        diag("hls-saved", { file: buildFilename(item, r.ext), bytes: r.blob.size });
-        saveBlob(r.blob, buildFilename(item, r.ext));
-        toast("Saved " + buildFilename(item, r.ext));
+        diag("hls-saved", { file: buildFilename(item, r.ext), bytes: r.bytes || (r.blob && r.blob.size), streamed: !!r.streamed });
+        if (!r.streamed && r.blob) saveBlob(r.blob, buildFilename(item, r.ext));
+        toast("已下載整片 " + buildFilename(item, r.ext) + "（" + ((r.bytes || 0) / 1048576).toFixed(1) + " MB）");
       }).catch((e) => { diag("hls-failed", { error: e.message }); toast("Download failed: " + e.message, true); }).finally(() => {
         if (btn) btn.disabled = false;
         if (prog) { prog.classList.remove("on"); if (prog.firstElementChild) prog.firstElementChild.style.width = "0%"; }
