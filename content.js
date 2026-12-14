@@ -328,6 +328,26 @@
   let ytMeta = { title: null, duration: 0, loaded: false };
   let ytStreamSeen = {};
 
+  // Drop any old ytStream items when the watch video changes (SPA nav) or
+  // when a same-type stream supersedes them: YouTube rotates signed URLs
+  // and issues many itags, so naive dedupe by URL/itag leaves a pile.
+  let ytVideoKey = "";
+  function currentYtVideoKey() {
+    try { return new URLSearchParams(location.search).get("v") || ""; } catch (e) { return ""; }
+  }
+  function pruneYtStreams(keepId, keepTag) {
+    if (currentYtVideoKey() !== ytVideoKey) {
+      ytVideoKey = currentYtVideoKey();
+      ytStreamSeen = {};
+      for (let i = items.length - 1; i >= 0; i--) if (items[i].ytStream) items.splice(i, 1);
+    }
+    if (keepId) {
+      for (let i = items.length - 1; i >= 0; i--) {
+        if (items[i].ytStream && items[i].id !== keepId && items[i].tag === keepTag) items.splice(i, 1);
+      }
+    }
+  }
+
   function isYouTubeWatchPage() {
     const h = location.hostname;
     if (!/(^|\.)youtube(-nocookie)?\.com$/.test(h)) return false;
@@ -391,8 +411,12 @@
 
   function ytStreamDownloadUrl(base) {
     if (!base) return base;
-    if (/[?&]range=/.test(base)) return base;
-    return base + "&range=0-999999999";
+    // Strip sq (segment index) and any existing range so the whole file is
+    // fetched in one request; googlevideo returns only one chunk otherwise
+    // (31-byte payloads seen in diagnostics).
+    let u = base.replace(/[?&]sq=[^&]*/, "").replace(/[?&]range=[^&]*/, "");
+    if (u.indexOf("?") === -1) u += "?";
+    return u + "&range=0-999999999";
   }
 
   function addYtStreamUrl(base) {
@@ -418,6 +442,7 @@
     // family) so a refreshed signature updates the existing card instead
     // of spawning a duplicate.
     const id = hashStr("yt:" + (itag || base) + ":" + (mime || tag));
+    pruneYtStreams(id, tag);
     const existing = items.find((i) => i.id === id);
     const title = ytMeta.title || document.title || "YouTube";
     const ext = kind === "webm" ? "webm" : (tag === "AUD" ? "m4a" : "mp4");
