@@ -75,6 +75,8 @@
 .vdl-progress { height: 4px; background: var(--vdl-raise); border-radius: 4px; overflow: hidden; margin: 0 12px 12px; display: none; }
 .vdl-progress.on { display: block; }
 .vdl-progress > i { display: block; height: 100%; width: 0%; background: var(--vdl-accent); transition: width 0.2s; }
+.vdl-progress-label { display: none; font-size: 11px; color: var(--vdl-sub); padding: 0 12px 10px; }
+.vdl-progress-label.on { display: block; }
 .vdl-help { background: var(--vdl-card); border: 1px solid var(--vdl-border); border-radius: 12px; padding: 14px; position: relative; }
 .vdl-help h4 { margin: 0 0 6px; font-size: 14px; }
 .vdl-help p { margin: 0 0 12px; color: var(--vdl-sub); font-size: 13px; }
@@ -882,6 +884,46 @@
     return { blob: new Blob(parts, { type: mime }), ext };
   }
 
+  function setProgress(item, pct, text) {
+    item._progressPct = pct;
+    item._progressText = text || "";
+    if (item._prog) {
+      item._prog.classList.add("on");
+      const f = item._prog.firstElementChild;
+      if (f) f.style.width = pct + "%";
+    }
+    if (item._progLabel) {
+      item._progLabel.classList.add("on");
+      item._progLabel.textContent = text || "";
+    }
+    if (item._mirrorTo) {
+      const m = item._mirrorTo;
+      m._progressPct = pct;
+      m._progressText = text || "";
+      if (m._prog) {
+        m._prog.classList.add("on");
+        const mf = m._prog.firstElementChild;
+        if (mf) mf.style.width = pct + "%";
+      }
+      if (m._progLabel) { m._progLabel.classList.add("on"); m._progLabel.textContent = text || ""; }
+    }
+  }
+  function clearProgress(item) {
+    if (item._mirrorTo) {
+      const m = item._mirrorTo;
+      m._downloading = false; m._alsoDownloading = false; m._progressPct = 0; m._progressText = "";
+      if (m._prog) { m._prog.classList.remove("on"); const mf = m._prog.firstElementChild; if (mf) mf.style.width = "0%"; }
+      if (m._progLabel) { m._progLabel.classList.remove("on"); m._progLabel.textContent = ""; }
+      item._mirrorTo = null;
+    }
+    item._downloading = false;
+    item._progressPct = 0;
+    item._progressText = "";
+    if (item._btn) item._btn.disabled = false;
+    if (item._prog) { item._prog.classList.remove("on"); const f = item._prog.firstElementChild; if (f) f.style.width = "0%"; }
+    if (item._progLabel) { item._progLabel.classList.remove("on"); item._progLabel.textContent = ""; }
+  }
+
   function findHlsItem() {
     // Prefer a media playlist; fall back to a master playlist.
     const hlsItems = items.filter((i) => i.kind === "hls" && i.url);
@@ -896,6 +938,12 @@
       const hls = findHlsItem();
       if (hls) {
         diag("download-via-hls", { from: item.kind, hlsUrl: redactUrl(hls.url) });
+        // Show the same progress on BOTH the clicked card and the HLS card.
+        const origSet = item._setProgress || null;
+        hls._mirrorTo = item;
+        item._downloading = true;
+        item._alsoDownloading = true;
+        setProgress(item, 0, "下載中 0%（經 HLS 清單整片下載）");
         if (hls._btn) hls._btn.click();
         else startDownload(hls);
         return;
@@ -904,20 +952,18 @@
     const k = item.kind;
     diag("download-click", { kind: k, tag: item.tag || null, ytStream: !!item.ytStream, segGroup: !!item.segGroup, url: redactUrl(item.url || "") });
     if (item.segGroup) {
-      const btn = item._btn; const prog = item._prog;
-      if (btn) btn.disabled = true;
-      if (prog) prog.classList.add("on");
+      if (item._btn) item._btn.disabled = true;
+      item._downloading = true;
+      setProgress(item, 0, "下載中 0%");
       downloadSegmentsFull(item, (cur, tot) => {
-        if (prog) prog.firstElementChild.style.width = Math.min(100, Math.round((cur / Math.max(tot, cur)) * 100)) + "%";
+        const pct = Math.min(100, Math.round((cur / Math.max(tot, cur)) * 100));
+        setProgress(item, pct, "下載中 " + pct + "%（" + cur + "/" + tot + " 段）");
       }).then((r) => {
         diag("segments-saved", { file: buildFilename(item, r.ext), bytes: r.blob.size });
         saveBlob(r.blob, buildFilename(item, r.ext));
         toast("已下載整片（依清單/編號補齊） " + buildFilename(item, r.ext));
       }).catch((e) => { diag("segments-failed", { error: e.message }); toast("整片下載失敗：" + e.message + "（若路徑非數字編號，請改用 HLS 清單項目）", true); })
-        .finally(() => {
-          if (btn) btn.disabled = false;
-          if (prog) { prog.classList.remove("on"); if (prog.firstElementChild) prog.firstElementChild.style.width = "0%"; }
-        });
+        .finally(() => { clearProgress(item); });
       return;
     }
     if (k === "blob") {
@@ -937,19 +983,18 @@
         }).catch((e) => toast("Failed: " + e.message, true));
         return;
       }
-      const btn = item._btn;
-      if (btn) { btn.disabled = true; }
-      const prog = item._prog;
-      if (prog) prog.classList.add("on");
+      if (item._btn) item._btn.disabled = true;
+      item._downloading = true;
+      setProgress(item, 0, "下載中 0%");
       downloadHls(item, item.quality, (cur, tot) => {
-        if (prog) prog.firstElementChild.style.width = Math.round((cur / tot) * 100) + "%";
+        const pct = Math.round((cur / tot) * 100);
+        setProgress(item, pct, "下載中 " + pct + "%（" + cur + "/" + tot + " 段）");
       }).then((r) => {
         diag("hls-saved", { file: buildFilename(item, r.ext), bytes: r.bytes || (r.blob && r.blob.size), streamed: !!r.streamed });
         if (!r.streamed && r.blob) saveBlob(r.blob, buildFilename(item, r.ext));
         toast("已下載整片 " + buildFilename(item, r.ext) + "（" + ((r.bytes || 0) / 1048576).toFixed(1) + " MB）");
       }).catch((e) => { diag("hls-failed", { error: e.message }); toast("Download failed: " + e.message, true); }).finally(() => {
-        if (btn) btn.disabled = false;
-        if (prog) { prog.classList.remove("on"); if (prog.firstElementChild) prog.firstElementChild.style.width = "0%"; }
+        clearProgress(item);
       });
       return;
     }
@@ -1124,6 +1169,7 @@
       "    </div>" +
       "  </div>" +
       '  <div class="vdl-progress"><i></i></div>' +
+      '  <div class="vdl-progress-label"></div>' +
       "</div>"
     );
   }
@@ -1137,6 +1183,12 @@
     if (!card) return;
     it._btn = card.querySelector('[data-c="download"]');
     it._prog = card.querySelector(".vdl-progress");
+    it._progLabel = card.querySelector(".vdl-progress-label");
+    if (it._downloading) {
+      it._btn.disabled = true;
+      if (it._prog) { it._prog.classList.add("on"); const f = it._prog.firstElementChild; if (f) f.style.width = (it._progressPct || 0) + "%"; }
+      if (it._progLabel) { it._progLabel.classList.add("on"); it._progLabel.textContent = it._progressText || ""; }
+    }
     const qual = card.querySelector('[data-c="quality"]');
     const menu = card.querySelector('[data-c="menu"]');
     const chev = card.querySelector('[data-c="chev"]');
