@@ -9,7 +9,7 @@
   const VdlCSS = `
 :host { all: initial; color-scheme: light dark; }
 * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
-:root {
+:host {
   --vdl-bg: #1b1b1d; --vdl-card: #232328; --vdl-raise: #2a2a30; --vdl-raise2: #34343c;
   --vdl-border: #2c2c30; --vdl-text: #e7e7ea; --vdl-sub: #b6b6bd; --vdl-mute: #8a8a90; --vdl-faint: #6a6a70;
   --vdl-accent: #2f6df6; --vdl-accent2: #3b78ff; --vdl-ring: rgba(47,109,246,0.5);
@@ -22,7 +22,7 @@
   --vdl-grad1: #232327; --vdl-dragbar: #3a3a40;
 }
 @media (prefers-color-scheme: light) {
-  :root {
+  :host {
     --vdl-bg: #ffffff; --vdl-card: #f5f5f7; --vdl-raise: #e9e9ee; --vdl-raise2: #dcdce3;
     --vdl-border: #d9d9e0; --vdl-text: #1c1c1e; --vdl-sub: #55555c; --vdl-mute: #75757d; --vdl-faint: #9a9aa2;
     --vdl-accent: #2f6df6; --vdl-accent2: #2563d8; --vdl-ring: rgba(47,109,246,0.35);
