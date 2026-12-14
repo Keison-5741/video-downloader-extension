@@ -120,6 +120,7 @@
   // ---- diagnostics: hidden log (auto-redacts signed query values) ----
   function redactUrl(u) {
     try {
+      if (u && String(u).indexOf("blob:") === 0) return String(u).split("?")[0];
       const x = new URL(u);
       const keys = [];
       x.searchParams.forEach((v, k) => keys.push(k));
@@ -1099,10 +1100,20 @@
       return;
     }
     const ext = item.ext || extFor(k);
-    const dlUrl = item.ytStream ? ytStreamDownloadUrl(item.url) : item.url;
+    if (item.ytStream) {
+      // Google video CDN rejects chrome.downloads (no Referer), so fetch
+      // with the page as Referer via the background proxy, then save the
+      // blob locally.
+      fetchBytes(ytStreamDownloadUrl(item.url)).then((b) => {
+        diag("yt-stream-downloaded", { bytes: b.length, ext, file: buildFilename(item, ext) });
+        saveBlob(new Blob([b], { type: "video/" + (ext === "ogg" ? "ogg" : "mp4") }), buildFilename(item, ext));
+        toast("已下載 " + buildFilename(item, ext) + "（" + (b.length / 1048576).toFixed(1) + " MB）");
+      }).catch((e) => { diag("yt-stream-failed", { error: e.message }); toast("下載失敗: " + e.message, true); });
+      return;
+    }
     sendBg({
       type: "vdl:download-url",
-      url: dlUrl,
+      url: item.url,
       filename: settings.filenameStyle === "url" ? undefined : baseName(item),
       ext,
       saveAs: settings.saveAs
