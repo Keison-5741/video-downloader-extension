@@ -17,7 +17,7 @@ Check what the page is playing and download it in one click so you can watch it 
 - 🔍 **自動偵測頁面媒體** — 掃描當前頁面（及子框架）的 `<video>`/`<audio>`、Performance 資源與播放器實際請求的網路串流，列出可下載項目。
 - ⬇️ **HLS 串流整片下載** — 抓完整 `.m3u8` 播放清單、依序下載所有 segment 後合成為單一檔案（支援 AES-128 解密、CORS 由背景服務代抓）。也可只存 `.m3u8` 清單本身。
 - ⏹️ **進度與取消** — 下載時顯示進度條 / 百分比 / 段數，旁邊有「✕ 取消」按鈕，點下立即中止並還原面板狀態。
-- 🎬 **YouTube 完整下載** — 攔截播放器已請求的簽名 `videoplayback` 網址（range 為選填），去掉 `range`，以背景服務的 Range 分塊抓取完整檔案（2 MB 一批，含 Referer/cookies），再以瀏覽器下載功能下載（背景下載中）。需先在 YouTube 播放影片數秒，才攔截得到簽名網址。
+- 🎬 **YouTube 完整下載** — 攔截播放器已請求的簽名 `videoplayback` 網址（range 為選填），去掉 `range`，以背景服務的 Range 分塊抓取完整檔案（2 MB 一批，含 Referer/cookies），再以瀏覽器下載功能下載（背景下載中）。若只有 `sabr=1` S-ABR 控制端點（舊版主路無法用），擴充會忽略該 URL，改走「完整 MSE 收集」：把頁面 `<video>` 從 0 連續播到結尾，並用去重後的全部唯一 chunk 合成 fMP4（目前為音影分檔）。需先在 YouTube 播放影片數秒，才攔截得到簽名網址或可播起的 `<video>`。
 - 🧩 **MSE / 串流片段補抓** — 播放器請求過的 `.ts` / `.m4s` segment 會同目錄自動成群，下載時由起始編號往後自動補抓至片尾（連續失敗 3 次停止），不依賴緩衝量。純 MSE blob 則合併已緩衝片段匯出 MP4。
 - 📦 **直連媒體檔下載** — MP4 / WebM / OGG 等直連，經背景服務以 `chrome.downloads` 落盤。
 - 🛠️ **面板操作** — 暗色面板與工具列圖示開關（無懸浮鈕）、拖曳移動、畫質選擇（Auto / 指定畫質）、Rename 改名、複製 URL、儲存前詢問、檔名依頁面標題或 URL、設定儲存於 `chrome.storage.sync`。
@@ -27,6 +27,7 @@ Check what the page is playing and download it in one click so you can watch it 
 
 - YouTube 完整下載需**先播放幾秒**（讓播放器發出 chunk 請求，攔截到簽名網址後才產生可下項目）。
 - 複合式音訊＋視訊（adaptive 分檔）音影分兩檔，尚未自動合併（未做 mux）。
+- YouTube S-ABR 控制端點（`sabr=1`）不是媒體 URL，本擴充不會將其建卡或下載；若完整 MSE 收集被觸發，收集期間頁面會播放。
 - 純 MSE 無播放清單、且 segment 檔名非數字編號（如隨機 UUID）時，無法推測未請求片段 — 此時請改用 HLS 清單項目下載。
 - DASH（`.mpd`）、SAMPLE-AES 加密串流不支援。
 - 下載完整性取決於播放器已請求的片段與網路可達性；S-ABR / Umpire 私有協議不解析（採網路攔截方式取得完整檔，不逆向簽名／HMAC）。
@@ -56,7 +57,7 @@ Check what the page is playing and download it in one click so you can watch it 
 - 🔍 **Auto-detect page media** — Scans the current page (and all frames) for `<video>`/`<audio>`, Performance resources, and the stream requests the player actually makes.
 - ⬇️ **Complete HLS download** — Fetches the full `.m3u8` playlist, downloads every segment in order, and merges them into a single file (supports AES-128 decryption; CORS handled by the background worker). You can also save just the `.m3u8` playlist.
 - ⏹️ **Progress and cancel** — Progress bar / percentage / segment count while downloading, plus a "✕ Cancel" button that aborts immediately and restores the panel state.
-- 🎬 **Complete YouTube download** — Captures the signed `videoplayback` URLs the player requested (range optional), strips `range`, then fetches the whole file in 2 MB chunks via the background Range proxy (with cookies), and hands it to `chrome.downloads` (download starts in the background). Play the video for a few seconds first so a signed URL gets captured.
+- 🎬 **Complete YouTube download** — Captures the signed `videoplayback` URLs the player requested (range optional), strips `range`, then fetches the whole file in 2 MB chunks via the background Range proxy (with cookies), and hands it to `chrome.downloads` (download starts in the background). If only the `sabr=1` S-ABR control endpoint is available (the main path can't use it), the extension ignores that URL and falls back to "full MSE collection": it plays the page's `<video>` from 0 to the end and merges all unique deduped chunks into fMP4 (currently separate audio/video files). Play the video for a few seconds first so a signed URL is captured or the `<video>` can be driven.
 - 🧩 **MSE / segment completion** — Requested `.ts` / `.m4s` segments are grouped by directory; on download it fills missing segments by incrementing the numeric index until the end (stops after 3 consecutive failures), independent of how much is buffered. Pure MSE blobs are exported as merged MP4 from buffered chunks.
 - 📦 **Direct media files** — MP4 / WebM / OGG direct links downloaded via the background worker with `chrome.downloads`.
 - 🛠️ **Panel controls** — Dark panel toggled from the toolbar (no floating button), drag to move, quality picker (Auto/manual), rename, copy URL, ask-where-to-save, filename from page title or URL — settings stored in `chrome.storage.sync`.
@@ -66,6 +67,7 @@ Check what the page is playing and download it in one click so you can watch it 
 
 - YouTube complete download requires **playing for a few seconds** first, so the player issues chunk requests and a signed URL can be captured.
 - Adaptive separate audio/video tracks are downloaded as separate files (no automatic muxing yet).
+- YouTube S-ABR control endpoints (`sabr=1`) are not media URLs: the extension will not create cards or downloads for them; if full MSE collection is triggered, the page will play during collection.
 - Pure MSE without a playlist and with non-numeric segment names (e.g. random UUIDs) can't predict unrequested segments — use the HLS playlist item instead.
 - DASH (`.mpd`) and SAMPLE-AES encrypted streams are not supported.
 - Completeness depends on segments the player has requested and network reachability. The private S-ABR / Umpire protocol is not parsed (this extension uses network interception rather than reversing signatures/HMAC).

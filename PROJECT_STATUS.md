@@ -42,17 +42,17 @@
   - 偵測：`<video>/<audio>` + `performance` 資源 + MutationObserver + 4s 輪詢；分類 blob/hls/mp4/webm/dash/ogg/m4s/ts。
   - **YouTube 網路攔截**：`isYouTubeWatchPage` / `readYtPlayerResponse` / `refreshYtMeta` / `addYtStreamUrl` / `ytStreamDownloadUrl`；`init` 監聽 `vdl:net-url`（YouTube 走 `addYtStreamUrl`，其餘交 `addCapturedUrl`）。
   - **整片下載（不管緩衝）**：`addCapturedUrl()` 將攔截到的 `.m3u8` 建 HLS 項目、直連 mp4/webm/ogg 建 FULL 項目、`.ts`/`.m4s` 同目錄自動成群（`segGroup`）；`downloadSegmentsFull()` 由起始編號以模板遞增補抓至片尾（連續 3 次失敗停止），HLS 以完整播放清單下載。
-  - 下載分流：直連(mp4/webm/ogg)→chrome.downloads；HLS→抓 m3u8/AES-128 解密/併段→Blob（片段依 index 排序後再拼接，避免並發亂序）；blob(MSE)→best-effort fMP4（僅緩衝窗口，toast 已明確告知非完整；hook 無回應時自動以 `vdl:ensure-mse` 重試一次）。
+  - 下載分流：直連(mp4/webm/ogg)→chrome.downloads；HLS→抓 m3u8/AES-128 解密/併段→Blob（片段依 index 排序後再拼接，避免並發亂序）；blob(MSE)→**完整 MSE 收集**（content 端先驅動 `<video>` 從 0 播到結尾，讓 SourceBuffer 把整片片段都 `appendBuffer` 過一次，hook 以指紋去重後一次合併輸出；若無可播放 `<video>` 則退回只導出已緩衝視窗）；YouTube S-ABR 控制端點（`sabr=1`）不建卡、不下載，失敗時直接走這條完整 MSE 收集路徑。
   - **取消下載**：進度列右側「✕ 取消」按鈕（`AbortController`）；HLS 逐段寫入中 abort writer、段群組逐段補抓中 abort 迴圈、MSE/播放清單載入以 abort race 中斷；點取消（任何卡片）立即中止並還原進度/按鈕狀態，toast「已取消下載」；鏡像卡（如 MSE 卡轉走 HLS 整片）與實際下載卡的取消都能觸發同一個 controller（`activeAbort` 與反向查找）。
   - **排版修正**：媒體卡改為「縮圖+標題」在上、「Download 列」置底整列（`.vdl-media-bar`）；移除多餘 select；解析度/流別以 badge 顯示（`.vdl-badge2/3`）；Rename 移入選單。
   - Shadow DOM 暗色 UI、CSS 內嵌(`VdlCSS`)、可拖曳、Toast、設定 modal。**右下角懸浮鈕（`.vdl-handle` FAB）已移除**，面板改由工具列圖示開啟。
-- `main-hook.js`(MAIN world)：hook `window.fetch` + `XMLHttpRequest.open` 攔截 `videoplayback`（range 為選填）與一般 `.m3u8/.mpd/.ts/.m4s/.mp4/.webm/.mov` 請求；hook `SourceBuffer.appendBuffer` 累積 MSE 並回應 `vdl:mse-get`/`vdl:mse-ping`。
+- `main-hook.js`(MAIN world)：hook `window.fetch` + `XMLHttpRequest.open` 攔截 `videoplayback`（range 為選填）與一般 `.m3u8/.mpd/.ts/.m4s/.mp4/.webm/.mov` 請求；**過濾 `sabr=1` S-ABR 控制端點**；hook `SourceBuffer.appendBuffer` 累積 MSE 並回應 `vdl:mse-get`/`vdl:mse-stats`/`vdl:mse-ping`（去重：同一指紋的 chunk 只保留第一份，stats 增加 `dup` 與 `bufferedEnd`）。
 - `mse-inject.js`(isolated, document_start)：注入 `main-hook.js` 至 MAIN world（fallback，與 manifest 宣告之 MAIN script 互補，共用 `__VDL_MAIN_HOOK__` guard）。
 - `icons/`：16/32/48/128。
 - `README.md`：繁體中文 / English 雙語版（功能、限制、安裝、使用、架構）。
 
 ## 已知限制
-- **YouTube 完整下載需「先播放幾秒」**（讓 player 發出 chunk 請求，攔截到簽名網址後才出現可下 item）；開面板即下載可能還沒抓到。
+- **YouTube 完整下載需「先播放幾秒」**（讓 player 發出 chunk 請求，攔截到簽名網址後才出現可下 item）；但若只攔截到 `sabr=1` 控制端點（舊版主路無法用），擴充會改走「完整 MSE 收集」：把 `<video>` 從 0 連續播到結尾並合併全部唯一 chunk（收集期間頁面會出聲/播放）。開面板即下載可能還沒抓到。
 - 若頁面 player 在 document_start 前就存了 `fetch` 引用（極罕見），可能漏抓 → 目前未見。
 - 多畫質：抓到幾個 chunk base 就出幾個 item（Video/Audio 分類）；adaptive 音影分兩檔（未做 mux）。
 - 純 MSE 無播放清單、且 segment 檔名非數字編號（如隨機 UUID）時，無法推測未請求片段 — 此時請改用 HLS 清單項目下載整片。
@@ -114,17 +114,17 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
   - Detection: `<video>/<audio>` + `performance` resources + MutationObserver + 4s polling; classification blob/hls/mp4/webm/dash/ogg/m4s/ts.
   - **YouTube network interception**: `isYouTubeWatchPage` / `readYtPlayerResponse` / `refreshYtMeta` / `addYtStreamUrl` / `ytStreamDownloadUrl`; `init` listens for `vdl:net-url` (YouTube → `addYtStreamUrl`, everything else → `addCapturedUrl`).
   - **Full-file download (buffer-independent)**: `addCapturedUrl()` builds HLS items from captured `.m3u8`, FULL items from direct mp4/webm/ogg, and auto-groups `.ts`/`.m4s` by directory (`segGroup`); `downloadSegmentsFull()` fills from the first index by incrementing a template until the end (stops after 3 consecutive failures); HLS downloads via the complete playlist.
-  - Download routing: direct (mp4/webm/ogg)→chrome.downloads; HLS→fetch m3u8/AES-128 decrypt/merge segments→Blob (segments concatenated in index order to avoid concurrency races); blob(MSE)→best-effort fMP4 (buffered window only, toast clearly says it's incomplete; auto-retries once via `vdl:ensure-mse` when the hook doesn't respond).
+  - Download routing: direct (mp4/webm/ogg)→chrome.downloads; HLS→fetch m3u8/AES-128 decrypt/merge segments→Blob (segments concatenated in index order to avoid concurrency races); blob(MSE)→**full MSE collection** (the content script drives the `<video>` from 0 to the end so SourceBuffers append every segment once, then the hook dedupes repeats and merges all unique chunks; if no playable `<video>` exists, it falls back to exporting the already-buffered window); YouTube S-ABR control endpoints (`sabr=1`) create no card and no download; on YT stream failure the code goes through this full MSE collection path.
   - **Cancel download**: the "✕ 取消" button in the progress row (`AbortController`); aborts the writer mid-HLS-write, the segment-fill loop, and playlist/MSE loads via an abort race; any card's cancel aborts immediately and restores progress/button state; mirrored cards (e.g. an MSE card routed to HLS) share one controller via `activeAbort` and a reverse lookup.
   - **Layout fix**: media cards now show "thumbnail + title" on top and the Download row full-width at the bottom (`.vdl-media-bar`); redundant select removed; resolution/stream type shown as badges (`.vdl-badge2/3`); Rename moved into the menu.
   - Shadow-DOM dark UI, inline CSS (`VdlCSS`), draggable, Toast, settings modal. **The bottom-right floating button (`.vdl-handle` FAB) has been removed** — the panel now opens from the toolbar icon.
-- `main-hook.js` (MAIN world): hooks `window.fetch` + `XMLHttpRequest.open` to intercept `videoplayback` (range optional) and generic `.m3u8/.mpd/.ts/.m4s/.mp4/.webm/.mov` requests; hooks `SourceBuffer.appendBuffer` to accumulate MSE and answers `vdl:mse-get`/`vdl:mse-ping`.
+- `main-hook.js` (MAIN world): hooks `window.fetch` + `XMLHttpRequest.open` to intercept `videoplayback` (range optional) and generic `.m3u8/.mpd/.ts/.m4s/.mp4/.webm/.mov` requests; **filters `sabr=1` S-ABR control endpoints**; hooks `SourceBuffer.appendBuffer` to accumulate MSE and answers `vdl:mse-get`/`vdl:mse-stats`/`vdl:mse-ping` (dedupe: repeated fingerprint chunks keep only the first copy; stats include `dup` and `bufferedEnd`).
 - `mse-inject.js` (isolated, document_start): injects `main-hook.js` into the MAIN world (fallback complementing the manifest-declared MAIN script, sharing the `__VDL_MAIN_HOOK__` guard).
 - `icons/`: 16/32/48/128.
 - `README.md`: bilingual Traditional Chinese / English (features, limitations, installation, usage, architecture).
 
 ## Known limitations
-- **Complete YouTube download requires "playing a few seconds first"** (let the player issue chunk requests; items appear only after a signed URL is captured) — downloading immediately on panel open may not have caught one yet.
+- **Complete YouTube download requires "playing a few seconds" first** (let the player issue chunk requests; items appear only after a signed URL is captured) — but if only the `sabr=1` S-ABR control endpoint is captured (the old main path cannot use it), the extension falls back to "full MSE collection": it drives the `<video>` from 0 to the end and merges all unique chunks (note: the page will play during collection). Downloading immediately on panel open may not have caught one yet.
 - If the page player saved a `fetch` reference before document_start (rare), capture may be missed → not seen so far.
 - Multiple qualities: one item per captured chunk base (Video/Audio classification); adaptive audio/video are separate files (no mux yet).
 - Pure MSE without a playlist and with non-numeric segment names (e.g. random UUIDs) cannot predict unrequested segments — use the HLS playlist item for the full file instead.
@@ -139,7 +139,7 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
 5. If still a tiny file/403 → open DevTools Console and paste back the `[VDL-NET]`/`[VDL]` logs and Downloads status, and I'll fix it.
 
 ## Dead ends (recorded)
-- **MSE capture of the full video**: YouTube's sliding buffer window makes this impossible in principle → abandoned.
+- **MSE capture of the full video**: the naive "save the current buffered window" path only yields a fragment because YouTube uses a sliding buffer window; this is now worked around by: (a) driving the video through its entire timeline so every segment is appended once, and (b) deduping repeated chunks. Do not revive the buffered-window-only MSE path for YouTube.
 - **Deciphering signatureCipher (ytdl-core style)**: 2026 signatures use HMAC, markers are dead → abandoned (switched to network interception).
 - **S-ABR manifest parsing**: private Umpire binary protocol, high blind-implementation risk → abandoned (switched to network interception).
 - `content.css` fetched via fetch / `querySelector` through shadow DOM / isolated-world `SourceBuffer` patching → all fixed previously.

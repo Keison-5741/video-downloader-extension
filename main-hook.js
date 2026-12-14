@@ -13,7 +13,7 @@
 
     function entryFor(sb) {
       var e = store.map.get(sb);
-      if (!e) { e = { chunks: [], total: 0 }; store.map.set(sb, e); store.order.push(sb); }
+      if (!e) { e = { chunks: [], total: 0, seen: new Set(), dup: 0 }; store.map.set(sb, e); store.order.push(sb); }
       return e;
     }
     function bytesFrom(buf) {
@@ -22,6 +22,12 @@
         if (buf && buf.buffer instanceof ArrayBuffer) return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
       } catch (e) {}
       return null;
+    }
+    function fingerprint(b) {
+      // cheap stable key: length + first/last bytes + middle sample
+      var n = b.length, h = n;
+      if (n > 0) { h = (h * 31 + b[0]) ^ (h * 31 + b[n - 1]) ^ (h * 31 + b[(n / 2) | 0]); }
+      return n + ":" + h;
     }
     function install() {
       if (typeof self.SourceBuffer === "undefined") return false;
@@ -33,9 +39,16 @@
         try {
           var b = bytesFrom(buf);
           if (b && b.length) {
-            if (!capped && grandTotal + b.length <= CAP) {
+            var fp = fingerprint(b);
+            var e = entryFor(this);
+            if (e.seen.has(fp)) {
+              // Same chunk re-appended (e.g. after a seek the player re-sends
+              // an already-captured segment): keep the first copy so the
+              // collected fMP4 stays a clean, ordered stream.
+              e.dup++;
+            } else if (!capped && grandTotal + b.length <= CAP) {
               appends++; grandTotal += b.length;
-              var e = entryFor(this); e.chunks.push(b); e.total += b.length;
+              e.seen.add(fp); e.chunks.push(b); e.total += b.length;
             } else if (!capped) { capped = true; }
           }
         } catch (e) {}
@@ -54,12 +67,19 @@
       var d = e.data;
       if (!d) return;
       if (d.type === "vdl:mse-ping") { try { window.postMessage({ type: "vdl:mse-ping-back" }, "*"); } catch (_) {} return; }
+      if (d.type === "vdl:mse-stats") {
+        var tn = 0, td = 0;
+        try { store.order.forEach(function (sb) { var en = store.map.get(sb); tn += en ? en.total : 0; td += en ? en.dup : 0; }); } catch (e) {}
+        try { window.postMessage({ type: "vdl:mse-stats-back", id: d.id, stats: { hooked: true, buffers: store.order.length, totalBytes: tn, appends: appends, capped: capped, dup: td } }, "*"); } catch (_) {}
+        return;
+      }
       if (d.type !== "vdl:mse-get") return;
-      var out = [], transfer = [], totalBytes = 0;
+      var out = [], transfer = [], totalBytes = 0, totalDup = 0;
       try {
         store.order.forEach(function (sb) {
           var en = store.map.get(sb);
           totalBytes += en ? en.total : 0;
+          totalDup += en ? en.dup : 0;
           if (en && en.total > 0) {
             var merged = new Uint8Array(en.total); var o = 0;
             for (var i = 0; i < en.chunks.length; i++) { merged.set(en.chunks[i], o); o += en.chunks[i].length; }
@@ -67,7 +87,7 @@
           }
         });
       } catch (e) {}
-      var stats = { hooked: true, buffers: store.order.length, totalBytes: totalBytes, appends: appends, capped: capped };
+      var stats = { hooked: true, buffers: store.order.length, totalBytes: totalBytes, appends: appends, capped: capped, dup: totalDup };
       try { window.postMessage({ type: "vdl:mse-data", id: d.id, buffers: out, stats: stats }, "*", transfer); }
       catch (e) {}
     });
@@ -80,6 +100,10 @@
     function emitNet(u) {
       try {
         if (!u || typeof u !== "string" || u.indexOf("://") === -1) return;
+        // Skip S-ABR control session URLs: the player tracks are delivered
+        // via MSE, so these are not downloadable media files. Detect via the
+        // sabr=1 marker (the endpoint answers application/vnd.yt-ump).
+        if (/[?&]sabr=1(?:&|$)/.test(u)) return;
         var isYt = u.indexOf("videoplayback") !== -1 && u.indexOf("googlevideo") !== -1;
         var path = u.split(/[?#]/)[0].toLowerCase();
         var isMedia = /\.(m3u8|mpd|ts|m4s|mp4|m4v|webm|mov)(\.|$)/.test(path) || path.endsWith(".m3u8") || path.endsWith(".mpd");

@@ -421,6 +421,7 @@
 
   function addYtStreamUrl(base) {
     if (!base || ytStreamSeen[base]) return;
+    if (/[?&]sabr=1(?:&|$)/.test(base)) return; // S-ABR control endpoint, not a media URL
     ytStreamSeen[base] = true;
     diag("yt-stream-capture", { url: redactUrl(base) });
     let kind = "mp4", tag = "STREAM", label = "Stream";
@@ -913,6 +914,25 @@
     });
   }
 
+  function requestMseStats(timeout) {
+    return new Promise((resolve) => {
+      const id = "vdl" + Math.random().toString(36).slice(2);
+      let done = false;
+      function finish(res) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(res || null);
+      }
+      function handler(ev) {
+        if (ev.data && ev.data.type === "vdl:mse-stats-back" && ev.data.id === id) finish(ev.data.stats || null);
+      }
+      const timer = setTimeout(() => finish(null), timeout || 1000);
+      window.addEventListener("message", handler);
+      try { window.postMessage({ type: "vdl:mse-stats", id }, "*"); } catch (e) { clearTimeout(timer); finish(null); }
+    });
+  }
+
   function seekVideoToEnd() {
     const v = document.querySelector("video");
     if (!v) return false;
@@ -940,10 +960,44 @@
     }
   }
 
+  async function collectFullMse(item, signal) {
+    const v = (item && item.el) || document.querySelector("video");
+    if (!v || !isFinite(v.duration) || !(v.duration > 0)) return requestMse(1200);
+    // Force the player to append every segment once: play through the whole
+    // timeline from 0 to the end, then wait until the hook stops seeing new
+    // unique chunks. The accumulator dedupes repeats, so the collected fMP4
+    // tracks cover the full video.
+    try { v.currentTime = 0; } catch (e) {}
+    try { const p = v.play(); if (p && p.then) { p.catch(() => {}); } } catch (e) {}
+    const maxWaitMs = 4 * 60 * 1000;
+    const start = Date.now();
+    let last = -1;
+    let stable = 0;
+    let done = false;
+    const ended = () => { done = true; };
+    v.addEventListener("ended", ended, { once: true });
+    try {
+      while (!done && Date.now() - start < maxWaitMs) {
+        throwIfAborted(signal);
+        if (v.currentTime >= v.duration - 0.1) done = true;
+        const st = await requestMseStats(600);
+        const total = (st && st.totalBytes) || 0;
+        if (total > last) { last = total; stable = 0; }
+        else { stable++; if (stable >= 4) break; }
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    } finally {
+      v.removeEventListener("ended", ended);
+    }
+    const res = await requestMse(1500);
+    if (res && res.stats) { try { res.stats.bufferedEnd = v.currentTime; } catch (e) {} }
+    return res;
+  }
+
   async function downloadMse(item, signal) {
     diag("mse-download-start", { kind: item.kind, title: item.title });
     throwIfAborted(signal);
-    let res = await requestMse();
+    let res = await collectFullMse(item, signal);
     throwIfAborted(signal);
     diag("mse-result", { stats: res && res.stats ? res.stats : null, buffers: res && res.buffers ? res.buffers.length : 0 });
     let stats = res && res.stats ? res.stats : null;
@@ -972,7 +1026,8 @@
     });
     const totalBytes = tracks.reduce((s, ab) => s + ab.byteLength, 0);
     const mb = (totalBytes / 1048576).toFixed(1);
-    toast("已存 " + tracks.length + " 軌 fMP4（僅含已緩衝 " + mb + " MB，非完整）。YouTube 請改用 YT 項目下完整檔。", totalBytes < 20 * 1048576);
+    const full = !!(stats && stats.bufferedEnd && item.duration && stats.bufferedEnd >= item.duration - 0.5);
+    toast("已存 " + tracks.length + " 軌 fMP4（" + mb + " MB，" + (full ? "完整收集" : "已緩衝部分") + "）", !full && totalBytes < 20 * 1048576);
   }
 
   // 不管緩衝：segment 群組直接依起始編號往後補抓到 404 為止；若有對應 .m3u8 優先以清單整片下載。
@@ -1245,8 +1300,6 @@
         const blobItem = items.find((i) => i.kind === "blob");
         if (blobItem) {
           diag("yt-stream-failed-fallback", { error: e.message, blob: true });
-          try { seekVideoToEnd(); } catch (_) {}
-          await waitForMseSeek();
           return downloadMse(blobItem, ac.signal);
         }
         diag("yt-stream-failed", { error: e.message });
