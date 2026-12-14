@@ -13,7 +13,7 @@
 
 ## 本次關鍵發現（決定架構）
 對 2026-12 的 YouTube 實測逆向了 player 機制，結論如下：
-1. **MSE 攔截本質上只抓到「已緩衝窗口」**：YouTube 的 SourceBuffer 會隨時移除舊片段（滑動窗口），所以 `appendBuffer` 累積永遠不是完整影片 → 舊版下出 133KB 的根因。**MSE 路徑對 YouTube 已確認無效於完整下載。**
+1. **MSE 攔截單靠目前緩衝內容只抓得到「已緩衝窗口」**：YouTube 的 SourceBuffer 會隨時移除舊片段（滑動窗口），所以只讀已累積 chunk 永遠不完整 → 舊版下出 133KB 的根因。現在改為主動把影片整段播放完，讓每個片段至少被 `appendBuffer` 過一次，再以去重累積成完整檔。
 2. **簽名已改為 HMAC 計算**（player.js 內 `b.encrypt(m)` / `hmac` / `signatureTimestamp`），**不再是舊的 base64 字串擾動**。ytdl-core 4.11.5 的 markers（`a.set("alr","yes");c&&(c=`）在当前 player.js **已匹配不到** → 「解 signatureCipher」这条路断了。
 3. **高畫質（1080p+）走 S-ABR / Umpire 協議**（`streamingData.serverAbrStreamingUrl`，`content-type: application/vnd.yt-ump`）：
    - 需要 `Referer: https://www.youtube.com/` 回傳 200（無 Referer 會 403）。
@@ -46,7 +46,7 @@
   - **取消下載**：進度列右側「✕ 取消」按鈕（`AbortController`）；HLS 逐段寫入中 abort writer、段群組逐段補抓中 abort 迴圈、MSE/播放清單載入以 abort race 中斷；點取消（任何卡片）立即中止並還原進度/按鈕狀態，toast「已取消下載」；鏡像卡（如 MSE 卡轉走 HLS 整片）與實際下載卡的取消都能觸發同一個 controller（`activeAbort` 與反向查找）。
   - **排版修正**：媒體卡改為「縮圖+標題」在上、「Download 列」置底整列（`.vdl-media-bar`）；移除多餘 select；解析度/流別以 badge 顯示（`.vdl-badge2/3`）；Rename 移入選單。
   - Shadow DOM 暗色 UI、CSS 內嵌(`VdlCSS`)、可拖曳、Toast、設定 modal。**右下角懸浮鈕（`.vdl-handle` FAB）已移除**，面板改由工具列圖示開啟。
-- `main-hook.js`(MAIN world)：hook `window.fetch` + `XMLHttpRequest.open` 攔截 `videoplayback`（range 為選填）與一般 `.m3u8/.mpd/.ts/.m4s/.mp4/.webm/.mov` 請求；**過濾 `sabr=1` S-ABR 控制端點**；hook `SourceBuffer.appendBuffer` 累積 MSE 並回應 `vdl:mse-get`/`vdl:mse-stats`/`vdl:mse-ping`（去重：同一指紋的 chunk 只保留第一份，stats 增加 `dup` 與 `bufferedEnd`）。
+- `main-hook.js`(MAIN world)：hook `window.fetch` + `XMLHttpRequest.open` 攔截 `videoplayback`（range 為選填）與一般 `.m3u8/.mpd/.ts/.m4s/.mp4/.webm/.mov` 請求；**過濾 `sabr=1` S-ABR 控制端點**；hook `SourceBuffer.appendBuffer` 累積 MSE 並回應 `vdl:mse-get`/`vdl:mse-ping`（去重：同一 chunk 指紋只保留第一份，stats 增加 `dup`；`bufferedEnd` 由 content 在完整收集後補上）。
 - `mse-inject.js`(isolated, document_start)：注入 `main-hook.js` 至 MAIN world（fallback，與 manifest 宣告之 MAIN script 互補，共用 `__VDL_MAIN_HOOK__` guard）。
 - `icons/`：16/32/48/128。
 - `README.md`：繁體中文 / English 雙語版（功能、限制、安裝、使用、架構）。
@@ -55,7 +55,7 @@
 - **YouTube 完整下載需「先播放幾秒」**（讓 player 發出 chunk 請求，攔截到簽名網址後才出現可下 item）；但若只攔截到 `sabr=1` 控制端點（舊版主路無法用），擴充會改走「完整 MSE 收集」：把 `<video>` 從 0 連續播到結尾並合併全部唯一 chunk（收集期間頁面會出聲/播放）。開面板即下載可能還沒抓到。
 - 若頁面 player 在 document_start 前就存了 `fetch` 引用（極罕見），可能漏抓 → 目前未見。
 - 多畫質：抓到幾個 chunk base 就出幾個 item（Video/Audio 分類）；adaptive 音影分兩檔（未做 mux）。
-- 純 MSE 無播放清單、且 segment 檔名非數字編號（如隨機 UUID）時，無法推測未請求片段 — 此時請改用 HLS 清單項目下載整片。
+- 純 MSE 無播放清單時，請改用 MSE 項目下載：下載前會主動播放 `<video>` 到結尾，合併所有唯一 chunk（不再只依賴已緩衝視窗）。
 - S-ABR control endpoint 若被誤當流（無 range 已過濾）→ 低風險；仍無「下載完成體積過小」自動警報（可後補 `chrome.downloads.onChanged` 體積檢查）。
 - DASH `.mpd`、SAMPLE-AES 仍不支援；`SubtleCrypto` 需 secure context。
 
@@ -85,7 +85,7 @@ Model it on "Video Download Helper": detect the page's media and download from a
 
 ## Key findings (decision-driving)
 Reverse-engineering the December 2026 YouTube player led to these conclusions:
-1. **MSE interception only ever captures the buffered window**: YouTube's SourceBuffer continually removes old segments (sliding window), so accumulating `appendBuffer` can never yield the full video → this is the root cause of the old 133KB downloads. **The MSE path is confirmed invalid for complete YouTube downloads.**
+1. **Passive MSE interception only captures the already-buffered window**: YouTube's SourceBuffer continually removes old segments (sliding window), so just reading whatever has accumulated can never mean the full video → the root cause of the old 133KB downloads. The current approach instead actively plays the video through to the end so every segment is appended at least once, then dedupes and merges the accumulated chunks into a complete file.
 2. **Signatures are now computed with HMAC** (`b.encrypt(m)` / `hmac` / `signatureTimestamp` inside player.js), **no longer the old base64 string shuffling**. The ytdl-core 4.11.5 markers (`a.set("alr","yes");c&&(c=`) **no longer match** in the current player.js → "deciphering signatureCipher" is a dead end.
 3. **High resolutions (1080p+) use the S-ABR / Umpire protocol** (`streamingData.serverAbrStreamingUrl`, `content-type: application/vnd.yt-ump`):
    - Requires `Referer: https://www.youtube.com/` to return 200 (403 without it).
@@ -118,7 +118,7 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
   - **Cancel download**: the "✕ 取消" button in the progress row (`AbortController`); aborts the writer mid-HLS-write, the segment-fill loop, and playlist/MSE loads via an abort race; any card's cancel aborts immediately and restores progress/button state; mirrored cards (e.g. an MSE card routed to HLS) share one controller via `activeAbort` and a reverse lookup.
   - **Layout fix**: media cards now show "thumbnail + title" on top and the Download row full-width at the bottom (`.vdl-media-bar`); redundant select removed; resolution/stream type shown as badges (`.vdl-badge2/3`); Rename moved into the menu.
   - Shadow-DOM dark UI, inline CSS (`VdlCSS`), draggable, Toast, settings modal. **The bottom-right floating button (`.vdl-handle` FAB) has been removed** — the panel now opens from the toolbar icon.
-- `main-hook.js` (MAIN world): hooks `window.fetch` + `XMLHttpRequest.open` to intercept `videoplayback` (range optional) and generic `.m3u8/.mpd/.ts/.m4s/.mp4/.webm/.mov` requests; **filters `sabr=1` S-ABR control endpoints**; hooks `SourceBuffer.appendBuffer` to accumulate MSE and answers `vdl:mse-get`/`vdl:mse-stats`/`vdl:mse-ping` (dedupe: repeated fingerprint chunks keep only the first copy; stats include `dup` and `bufferedEnd`).
+- `main-hook.js` (MAIN world): hooks `window.fetch` + `XMLHttpRequest.open` to intercept `videoplayback` (range optional) and generic `.m3u8/.mpd/.ts/.m4s/.mp4/.webm/.mov` requests; **filters `sabr=1` S-ABR control endpoints**; hooks `SourceBuffer.appendBuffer` to accumulate MSE and answers `vdl:mse-get`/`vdl:mse-ping` (dedupe: repeated identical chunks keep only the first copy; stats include `dup`; `bufferedEnd` is set by content after full collection).
 - `mse-inject.js` (isolated, document_start): injects `main-hook.js` into the MAIN world (fallback complementing the manifest-declared MAIN script, sharing the `__VDL_MAIN_HOOK__` guard).
 - `icons/`: 16/32/48/128.
 - `README.md`: bilingual Traditional Chinese / English (features, limitations, installation, usage, architecture).
@@ -127,7 +127,7 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
 - **Complete YouTube download requires "playing a few seconds" first** (let the player issue chunk requests; items appear only after a signed URL is captured) — but if only the `sabr=1` S-ABR control endpoint is captured (the old main path cannot use it), the extension falls back to "full MSE collection": it drives the `<video>` from 0 to the end and merges all unique chunks (note: the page will play during collection). Downloading immediately on panel open may not have caught one yet.
 - If the page player saved a `fetch` reference before document_start (rare), capture may be missed → not seen so far.
 - Multiple qualities: one item per captured chunk base (Video/Audio classification); adaptive audio/video are separate files (no mux yet).
-- Pure MSE without a playlist and with non-numeric segment names (e.g. random UUIDs) cannot predict unrequested segments — use the HLS playlist item for the full file instead.
+- Pure MSE without a playlist can still be downloaded fully: the extension plays the `<video>` to the end and merges all unique chunks.
 - The S-ABR control endpoint being mistaken for a stream is low risk (no-`range` filtered out); still no automatic "downloaded file too small" alert (could add a `chrome.downloads.onChanged` size check).
 - DASH `.mpd` and SAMPLE-AES are still unsupported; `SubtleCrypto` requires a secure context.
 

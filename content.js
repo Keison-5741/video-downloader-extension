@@ -914,65 +914,16 @@
     });
   }
 
-  function requestMseStats(timeout) {
-    return new Promise((resolve) => {
-      const id = "vdl" + Math.random().toString(36).slice(2);
-      let done = false;
-      function finish(res) {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        resolve(res || null);
-      }
-      function handler(ev) {
-        if (ev.data && ev.data.type === "vdl:mse-stats-back" && ev.data.id === id) finish(ev.data.stats || null);
-      }
-      const timer = setTimeout(() => finish(null), timeout || 1000);
-      window.addEventListener("message", handler);
-      try { window.postMessage({ type: "vdl:mse-stats", id }, "*"); } catch (e) { clearTimeout(timer); finish(null); }
-    });
-  }
-
-  function seekVideoToEnd() {
-    const v = document.querySelector("video");
-    if (!v) return false;
-    try {
-      if (isFinite(v.duration) && v.duration > 0) v.currentTime = v.duration;
-      else v.currentTime = 1e7;
-    } catch (e) {}
-    return true;
-  }
-
-  async function waitForMseSeek(maxWaitMs) {
-    maxWaitMs = maxWaitMs || 10000;
-    const start = Date.now();
-    let last = -1;
-    let stable = 0;
-    while (Date.now() - start < maxWaitMs) {
-      try {
-        const res = await requestMse();
-        const total = (res && res.stats && res.stats.totalBytes) || 0;
-        if (total > last) { last = total; stable = 0; }
-        else { stable++; if (stable >= 2) break; }
-      } catch (e) {}
-      if (Date.now() - start >= maxWaitMs) break;
-      await new Promise((r) => setTimeout(r, 500));
-    }
-  }
-
   async function collectFullMse(item, signal) {
     const v = (item && item.el) || document.querySelector("video");
     if (!v || !isFinite(v.duration) || !(v.duration > 0)) return requestMse(1200);
     // Force the player to append every segment once: play through the whole
-    // timeline from 0 to the end, then wait until the hook stops seeing new
-    // unique chunks. The accumulator dedupes repeats, so the collected fMP4
-    // tracks cover the full video.
+    // timeline from 0 to the end. The accumulator dedupes repeats, so the
+    // collected fMP4 tracks cover the full video.
     try { v.currentTime = 0; } catch (e) {}
     try { const p = v.play(); if (p && p.then) { p.catch(() => {}); } } catch (e) {}
-    const maxWaitMs = 4 * 60 * 1000;
+    const maxWaitMs = Math.max(60 * 1000, v.duration * 1500);
     const start = Date.now();
-    let last = -1;
-    let stable = 0;
     let done = false;
     const ended = () => { done = true; };
     v.addEventListener("ended", ended, { once: true });
@@ -980,11 +931,7 @@
       while (!done && Date.now() - start < maxWaitMs) {
         throwIfAborted(signal);
         if (v.currentTime >= v.duration - 0.1) done = true;
-        const st = await requestMseStats(600);
-        const total = (st && st.totalBytes) || 0;
-        if (total > last) { last = total; stable = 0; }
-        else { stable++; if (stable >= 4) break; }
-        await new Promise((r) => setTimeout(r, 400));
+        await new Promise((r) => setTimeout(r, 500));
       }
     } finally {
       v.removeEventListener("ended", ended);

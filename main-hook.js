@@ -13,7 +13,7 @@
 
     function entryFor(sb) {
       var e = store.map.get(sb);
-      if (!e) { e = { chunks: [], total: 0, seen: new Set(), dup: 0 }; store.map.set(sb, e); store.order.push(sb); }
+      if (!e) { e = { chunks: [], total: 0, seen: new Map(), dup: 0 }; store.map.set(sb, e); store.order.push(sb); }
       return e;
     }
     function bytesFrom(buf) {
@@ -29,6 +29,11 @@
       if (n > 0) { h = (h * 31 + b[0]) ^ (h * 31 + b[n - 1]) ^ (h * 31 + b[(n / 2) | 0]); }
       return n + ":" + h;
     }
+    function sameBytes(a, b) {
+      if (a.length !== b.length) return false;
+      for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+      return true;
+    }
     function install() {
       if (typeof self.SourceBuffer === "undefined") return false;
       var proto = self.SourceBuffer.prototype;
@@ -41,15 +46,21 @@
           if (b && b.length) {
             var fp = fingerprint(b);
             var e = entryFor(this);
-            if (e.seen.has(fp)) {
+            var prior = e.seen.get(fp) || [];
+            var isDup = false;
+            for (var i = 0; i < prior.length; i++) if (sameBytes(prior[i], b)) { isDup = true; break; }
+            if (isDup) {
               // Same chunk re-appended (e.g. after a seek the player re-sends
               // an already-captured segment): keep the first copy so the
               // collected fMP4 stays a clean, ordered stream.
               e.dup++;
-            } else if (!capped && grandTotal + b.length <= CAP) {
-              appends++; grandTotal += b.length;
-              e.seen.add(fp); e.chunks.push(b); e.total += b.length;
-            } else if (!capped) { capped = true; }
+            } else {
+              prior.push(b); e.seen.set(fp, prior);
+              if (!capped && grandTotal + b.length <= CAP) {
+                appends++; grandTotal += b.length;
+                e.chunks.push(b); e.total += b.length;
+              } else if (!capped) { capped = true; }
+            }
           }
         } catch (e) {}
         return origAppend.apply(this, arguments);
@@ -67,12 +78,6 @@
       var d = e.data;
       if (!d) return;
       if (d.type === "vdl:mse-ping") { try { window.postMessage({ type: "vdl:mse-ping-back" }, "*"); } catch (_) {} return; }
-      if (d.type === "vdl:mse-stats") {
-        var tn = 0, td = 0;
-        try { store.order.forEach(function (sb) { var en = store.map.get(sb); tn += en ? en.total : 0; td += en ? en.dup : 0; }); } catch (e) {}
-        try { window.postMessage({ type: "vdl:mse-stats-back", id: d.id, stats: { hooked: true, buffers: store.order.length, totalBytes: tn, appends: appends, capped: capped, dup: td } }, "*"); } catch (_) {}
-        return;
-      }
       if (d.type !== "vdl:mse-get") return;
       var out = [], transfer = [], totalBytes = 0, totalDup = 0;
       try {
