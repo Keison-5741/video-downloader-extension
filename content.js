@@ -61,17 +61,17 @@
 .vdl-badge { display: inline-block; font-size: 10px; font-weight: 700; letter-spacing: 0.4px; color: var(--vdl-badge-fg); border: 1px solid var(--vdl-badge-bd); background: var(--vdl-badge-bg); border-radius: 4px; padding: 1px 5px; margin-right: 6px; vertical-align: middle; }
 .vdl-badge2 { color: var(--vdl-badge2-fg); border-color: var(--vdl-badge2-bd); background: var(--vdl-badge2-bg); font-weight: 600; }
 .vdl-badge3 { color: var(--vdl-badge3-fg); border-color: var(--vdl-badge3-bd); background: var(--vdl-badge3-bg); }
-.vdl-media-bar { display: flex; align-items: center; gap: 8px; padding: 2px 12px 12px; }
+.vdl-media-bar { display: flex; align-items: center; gap: 8px; padding: 2px 12px 12px; flex-wrap: nowrap; }
 .vdl-select { background: var(--vdl-raise); color: var(--vdl-text); border: 1px solid var(--vdl-border); border-radius: 8px; padding: 6px 8px; font-size: 12px; cursor: pointer; max-width: 96px; }
 .vdl-select:disabled { opacity: 0.55; cursor: default; }
 .vdl-iconbtn { background: var(--vdl-raise); border: 1px solid var(--vdl-border); color: var(--vdl-sub); border-radius: 8px; width: 34px; height: 34px; display: flex; align-items: center; justify-content: center; cursor: pointer; font-size: 15px; flex: 0 0 auto; }
 .vdl-iconbtn:hover { background: var(--vdl-raise2); }
-.vdl-download { margin-left: auto; background: var(--vdl-accent); color: #fff; border: none; border-radius: 8px 0 0 8px; padding: 8px 16px; font-size: 13px; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.vdl-download { background: var(--vdl-accent); color: #fff; border: none; border-radius: 8px 0 0 8px; padding: 8px 16px; font-size: 13px; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
 .vdl-download:hover { background: var(--vdl-accent2); }
 .vdl-download:disabled { opacity: 0.6; cursor: default; }
 .vdl-chev { margin-left: -6px; background: var(--vdl-accent); color: #fff; border: none; border-radius: 0 8px 8px 0; width: 28px; cursor: pointer; font-size: 12px; flex: 0 0 auto; }
 .vdl-chev:hover { background: var(--vdl-accent2); }
-.vdl-menu-wrap { margin-left: auto; position: relative; }
+.vdl-menu-wrap { margin-left: auto; position: relative; display: flex; align-items: center; }
 .vdl-progress { height: 4px; background: var(--vdl-raise); border-radius: 4px; overflow: hidden; margin: 0 12px 12px; display: none; }
 .vdl-progress.on { display: block; }
 .vdl-progress > i { display: block; height: 100%; width: 0%; background: var(--vdl-accent); transition: width 0.2s; }
