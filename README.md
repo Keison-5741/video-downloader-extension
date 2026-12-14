@@ -17,7 +17,7 @@ Check what the page is playing and download it in one click so you can watch it 
 - 🔍 **自動偵測頁面媒體** — 掃描當前頁面（及子框架）的 `<video>`/`<audio>`、Performance 資源與播放器實際請求的網路串流，列出可下載項目。
 - ⬇️ **HLS 串流整片下載** — 抓完整 `.m3u8` 播放清單、依序下載所有 segment 後合成為單一檔案（支援 AES-128 解密、CORS 由背景服務代抓）。也可只存 `.m3u8` 清單本身。
 - ⏹️ **進度與取消** — 下載時顯示進度條 / 百分比 / 段數，旁邊有「✕ 取消」按鈕，點下立即中止並還原面板狀態。
-- 🎬 **YouTube 完整下載** — 攔截播放器已請求且帶 `range=` 的簽名 `videoplayback` 網址，去掉 `range` 後以 `range=0-999999999` 補齊，透過瀏覽器下載功能一次抓完完整檔案（含 cookies）。需先在 YouTube 播放影片數秒，才攔截得到簽名網址。
+- 🎬 **YouTube 完整下載** — 攔截播放器已請求的簽名 `videoplayback` 網址（range 為選填），去掉 `range` 後以 `range=0-999999999` 補齊，透過瀏覽器下載功能一次抓完完整檔案（含 cookies）。需先在 YouTube 播放影片數秒，才攔截得到簽名網址。
 - 🧩 **MSE / 串流片段補抓** — 播放器請求過的 `.ts` / `.m4s` segment 會同目錄自動成群，下載時由起始編號往後自動補抓至片尾（連續失敗 3 次停止），不依賴緩衝量。純 MSE blob 則合併已緩衝片段匯出 MP4。
 - 📦 **直連媒體檔下載** — MP4 / WebM / OGG 等直連，經背景服務以 `chrome.downloads` 落盤。
 - 🛠️ **面板操作** — 暗色面板與工具列圖示開關（無懸浮鈕）、拖曳移動、畫質選擇（Auto / 指定畫質）、Rename 改名、複製 URL、儲存前詢問、檔名依頁面標題或 URL、設定儲存於 `chrome.storage.sync`。
@@ -56,7 +56,7 @@ Check what the page is playing and download it in one click so you can watch it 
 - 🔍 **Auto-detect page media** — Scans the current page (and all frames) for `<video>`/`<audio>`, Performance resources, and the stream requests the player actually makes.
 - ⬇️ **Complete HLS download** — Fetches the full `.m3u8` playlist, downloads every segment in order, and merges them into a single file (supports AES-128 decryption; CORS handled by the background worker). You can also save just the `.m3u8` playlist.
 - ⏹️ **Progress and cancel** — Progress bar / percentage / segment count while downloading, plus a "✕ Cancel" button that aborts immediately and restores the panel state.
-- 🎬 **Complete YouTube download** — Captures the signed `videoplayback` URLs the player requested (those with `range=`), strips `range`, then replays with `range=0-999999999` to get the whole file in one go through `chrome.downloads` (with cookies). Play the video for a few seconds first so a signed URL gets captured.
+- 🎬 **Complete YouTube download** — Captures the signed `videoplayback` URLs the player requested (range optional), strips `range`, then replays with `range=0-999999999` to get the whole file in one go through `chrome.downloads` (with cookies). Play the video for a few seconds first so a signed URL gets captured.
 - 🧩 **MSE / segment completion** — Requested `.ts` / `.m4s` segments are grouped by directory; on download it fills missing segments by incrementing the numeric index until the end (stops after 3 consecutive failures), independent of how much is buffered. Pure MSE blobs are exported as merged MP4 from buffered chunks.
 - 📦 **Direct media files** — MP4 / WebM / OGG direct links downloaded via the background worker with `chrome.downloads`.
 - 🛠️ **Panel controls** — Dark panel toggled from the toolbar (no floating button), drag to move, quality picker (Auto/manual), rename, copy URL, ask-where-to-save, filename from page title or URL — settings stored in `chrome.storage.sync`.

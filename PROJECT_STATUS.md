@@ -22,7 +22,7 @@
 
 ## 本次架構決策（改採網路攔截）
 **不逆向 HMAC/S-ABR，改抓「瀏覽器自己正在用的、已簽名的 videoplayback 網址」再回放。**
-- 頁面（MAIN world）在 `mse-inject.js` 內 hook `window.fetch` + `XMLHttpRequest.open`，攔截任何含 `videoplayback` 且**帶 `range=`** 的請求（帶 range 才是真正的媒體 chunk；S-ABR control endpoint 是無 range 請求，自動被過濾掉）。
+- 頁面（MAIN world）在 `mse-inject.js` 內 hook `window.fetch` + `XMLHttpRequest.open`，攔截任何含 `videoplayback` 的請求（range 為選填；S-ABR control endpoint 不含 videoplayback，自動被過濾掉）。
 - 去掉 `range=` 參數得到「該 format 的 base 網址」（已含簽名），`postMessage` → content。
 - content 端 `addYtStreamUrl()` 建立 item（依 URL 的 `ms=`/`mm=` 參數分類 Video/Audio）。
 - 下載時 `ytStreamDownloadUrl()` 對 base 補 `&range=0-999999999`，走 background `chrome.downloads`（串流落盤、含 cookies）→ **下完整檔**。
@@ -46,7 +46,7 @@
   - **取消下載**：進度列右側「✕ 取消」按鈕（`AbortController`）；HLS 逐段寫入中 abort writer、段群組逐段補抓中 abort 迴圈、MSE/播放清單載入以 abort race 中斷；點取消（任何卡片）立即中止並還原進度/按鈕狀態，toast「已取消下載」；鏡像卡（如 MSE 卡轉走 HLS 整片）與實際下載卡的取消都能觸發同一個 controller（`activeAbort` 與反向查找）。
   - **排版修正**：媒體卡改為「縮圖+標題」在上、「Download 列」置底整列（`.vdl-media-bar`）；移除多餘 select；解析度/流別以 badge 顯示（`.vdl-badge2/3`）；Rename 移入選單。
   - Shadow DOM 暗色 UI、CSS 內嵌(`VdlCSS`)、可拖曳、Toast、設定 modal。**右下角懸浮鈕（`.vdl-handle` FAB）已移除**，面板改由工具列圖示開啟。
-- `main-hook.js`(MAIN world)：hook `window.fetch` + `XMLHttpRequest.open` 攔截 `videoplayback`（只收帶 `range=`）與一般 `.m3u8/.mpd/.ts/.m4s/.mp4/.webm/.mov` 請求；hook `SourceBuffer.appendBuffer` 累積 MSE 並回應 `vdl:mse-get`/`vdl:mse-ping`。
+- `main-hook.js`(MAIN world)：hook `window.fetch` + `XMLHttpRequest.open` 攔截 `videoplayback`（range 為選填）與一般 `.m3u8/.mpd/.ts/.m4s/.mp4/.webm/.mov` 請求；hook `SourceBuffer.appendBuffer` 累積 MSE 並回應 `vdl:mse-get`/`vdl:mse-ping`。
 - `mse-inject.js`(isolated, document_start)：注入 `main-hook.js` 至 MAIN world（fallback，與 manifest 宣告之 MAIN script 互補，共用 `__VDL_MAIN_HOOK__` guard）。
 - `icons/`：16/32/48/128。
 - `README.md`：繁體中文 / English 雙語版（功能、限制、安裝、使用、架構）。
@@ -94,7 +94,7 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
 
 ## Architecture decision (switch to network interception)
 **Instead of reversing HMAC/S-ABR, capture the signed `videoplayback` URLs the browser itself is already using, then replay them.**
-- In the MAIN world (`mse-inject.js`), hook `window.fetch` + `XMLHttpRequest.open` and intercept any request containing `videoplayback` **with `range=`** (a `range=` request is a real media chunk; the S-ABR control endpoint has no `range`, so it is filtered out automatically).
+- In the MAIN world (`mse-inject.js`), hook `window.fetch` + `XMLHttpRequest.open` and intercept any request containing `videoplayback` (range is optional; the S-ABR control endpoint is filtered out automatically).
 - Strip `range=` to get that format's base URL (already signed), then `postMessage` → content script.
 - The content script's `addYtStreamUrl()` creates an item (classifying Video/Audio from the URL's `ms=`/`mm=` parameters).
 - On download, `ytStreamDownloadUrl()` appends `&range=0-999999999` to the base and goes through the background's `chrome.downloads` (streamed to disk, with cookies) → **complete file**.
@@ -118,7 +118,7 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
   - **Cancel download**: the "✕ 取消" button in the progress row (`AbortController`); aborts the writer mid-HLS-write, the segment-fill loop, and playlist/MSE loads via an abort race; any card's cancel aborts immediately and restores progress/button state; mirrored cards (e.g. an MSE card routed to HLS) share one controller via `activeAbort` and a reverse lookup.
   - **Layout fix**: media cards now show "thumbnail + title" on top and the Download row full-width at the bottom (`.vdl-media-bar`); redundant select removed; resolution/stream type shown as badges (`.vdl-badge2/3`); Rename moved into the menu.
   - Shadow-DOM dark UI, inline CSS (`VdlCSS`), draggable, Toast, settings modal. **The bottom-right floating button (`.vdl-handle` FAB) has been removed** — the panel now opens from the toolbar icon.
-- `main-hook.js` (MAIN world): hooks `window.fetch` + `XMLHttpRequest.open` to intercept `videoplayback` (only `range=` requests) and generic `.m3u8/.mpd/.ts/.m4s/.mp4/.webm/.mov` requests; hooks `SourceBuffer.appendBuffer` to accumulate MSE and answers `vdl:mse-get`/`vdl:mse-ping`.
+- `main-hook.js` (MAIN world): hooks `window.fetch` + `XMLHttpRequest.open` to intercept `videoplayback` (range optional) and generic `.m3u8/.mpd/.ts/.m4s/.mp4/.webm/.mov` requests; hooks `SourceBuffer.appendBuffer` to accumulate MSE and answers `vdl:mse-get`/`vdl:mse-ping`.
 - `mse-inject.js` (isolated, document_start): injects `main-hook.js` into the MAIN world (fallback complementing the manifest-declared MAIN script, sharing the `__VDL_MAIN_HOOK__` guard).
 - `icons/`: 16/32/48/128.
 - `README.md`: bilingual Traditional Chinese / English (features, limitations, installation, usage, architecture).
