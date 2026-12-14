@@ -1,6 +1,12 @@
 # PROJECT_STATUS — video_downloader 仿 Video Download Helper 的 Chrome 外掛
 
+[繁體中文](#繁體中文) | [English](#english)
+
 更新：2026-12-14
+
+---
+
+<a id="繁體中文"></a>
 
 ## 目前目標
 仿「Video Download Helper」：偵測當頁媒體、暗色面板一鍵下載。**重點：YouTube 要能下出「完整檔」而非 133KB 碎片。**
@@ -64,3 +70,74 @@
 - **解 signatureCipher（ytdl-core 式）**：2026 簽名改 HMAC，markers 失效 → 棄（改網路攔截）。
 - **S-ABR manifest 解析**：私有 Umpire 二進位協議，盲做風險高 → 棄（改網路攔截）。
 - `content.css` fetch 取 CSS / `querySelector` 穿透 shadow / isolated-world patch SourceBuffer → 皆先前已修。
+
+---
+
+<a id="english"></a>
+
+# PROJECT_STATUS — video_downloader: a Chrome extension modeled on Video Download Helper
+
+Last updated: 2026-12-14
+
+## Current goal
+Model it on "Video Download Helper": detect the page's media and download from a dark panel in one click. **Key requirement: YouTube must download as a complete file, not a 133KB fragment.**
+
+## Key findings (decision-driving)
+Reverse-engineering the December 2026 YouTube player led to these conclusions:
+1. **MSE interception only ever captures the buffered window**: YouTube's SourceBuffer continually removes old segments (sliding window), so accumulating `appendBuffer` can never yield the full video → this is the root cause of the old 133KB downloads. **The MSE path is confirmed invalid for complete YouTube downloads.**
+2. **Signatures are now computed with HMAC** (`b.encrypt(m)` / `hmac` / `signatureTimestamp` inside player.js), **no longer the old base64 string shuffling**. The ytdl-core 4.11.5 markers (`a.set("alr","yes");c&&(c=`) **no longer match** in the current player.js → "deciphering signatureCipher" is a dead end.
+3. **High resolutions (1080p+) use the S-ABR / Umpire protocol** (`streamingData.serverAbrStreamingUrl`, `content-type: application/vnd.yt-ump`):
+   - Requires `Referer: https://www.youtube.com/` to return 200 (403 without it).
+   - The response is a control message (96 bytes, "nested base64-wrapped protobuf"), **not the video itself**; actual format data needs further steps. It is a private binary protocol — blind implementation is very high risk.
+   - Therefore "direct signatureCipher / S-ABR manifest parsing" is not implemented.
+
+## Architecture decision (switch to network interception)
+**Instead of reversing HMAC/S-ABR, capture the signed `videoplayback` URLs the browser itself is already using, then replay them.**
+- In the MAIN world (`mse-inject.js`), hook `window.fetch` + `XMLHttpRequest.open` and intercept any request containing `videoplayback` **with `range=`** (a `range=` request is a real media chunk; the S-ABR control endpoint has no `range`, so it is filtered out automatically).
+- Strip `range=` to get that format's base URL (already signed), then `postMessage` → content script.
+- The content script's `addYtStreamUrl()` creates an item (classifying Video/Audio from the URL's `ms=`/`mm=` parameters).
+- On download, `ytStreamDownloadUrl()` appends `&range=0-999999999` to the base and goes through the background's `chrome.downloads` (streamed to disk, with cookies) → **complete file**.
+- Advantage: **immune to obfuscation/protocol changes** (no player.js parsing, no HMAC computation) — it only reuses signed URLs the page already succeeded with.
+- Title/duration: the content script's `readYtPlayerResponse()` parses `ytInitialPlayerResponse` inside `<script>` tags (verified to correctly extract title/lengthSeconds).
+
+## Verified so far (this environment, no Chrome, pure HTTP + Node)
+- ✅ Fetched a real YouTube watch page (dQw4w9WgXcQ); `readYtPlayerResponse` logic correctly parsed title, formats(1)+adaptive(26), and progressive itag18 containing signatureCipher.
+- ✅ Retrieved player.js (`/s/player/.../base.js`, ~3MB); **confirmed ytdl-core markers are dead** (`decipher marker present: false`).
+- ✅ S-ABR endpoint: 403 without Referer; 200 + 96-byte Umpire manifest with `Referer` (decoded nested base64→protobuf containing videoId + 40-byte token).
+- ⚠️ **Could not produce a playable file in this environment**: no Chrome here, so no real "format chunk signed URLs issued by the page" to verify `range=0-999999999` replay. **Keison-5741 needs to confirm in Chrome for ~30 seconds** (see below).
+
+## Completed work (project `/data/projects/video_downloader/`, GitHub: `Keison-5741/video_downloader`)
+- `manifest.json`: MV3, `downloads/storage/activeTab/tabs/scripting` + `<all_urls>`; content scripts: `main-hook.js` (MAIN world, document_start) + `content.js` (document_idle), both `all_frames`; also declares `web_accessible_resources: ["main-hook.js"]` so `mse-inject.js` injection works under strict CSP.
+- `background.js` (SW): `vdl:download-url` (chrome.downloads, sanitized filename/saveAs/uniquify), `vdl:fetch-url` (fetch proxied as base64, bypassing CORS), `vdl:get/set-state`, `vdl:ensure-mse` (re-registers the MAIN-world hook); `action.onClicked` toggle (with script re-injection fallback); `ensureMainHook()` on `onInstalled`/`onStartup`. **Removed** the dead `registerContentScripts`→`mse-hook.js` registration (file doesn't exist, failed silently).
+- `content.js`:
+  - Detection: `<video>/<audio>` + `performance` resources + MutationObserver + 4s polling; classification blob/hls/mp4/webm/dash/ogg/m4s/ts.
+  - **YouTube network interception**: `isYouTubeWatchPage` / `readYtPlayerResponse` / `refreshYtMeta` / `addYtStreamUrl` / `ytStreamDownloadUrl`; `init` listens for `vdl:net-url` (YouTube → `addYtStreamUrl`, everything else → `addCapturedUrl`).
+  - **Full-file download (buffer-independent)**: `addCapturedUrl()` builds HLS items from captured `.m3u8`, FULL items from direct mp4/webm/ogg, and auto-groups `.ts`/`.m4s` by directory (`segGroup`); `downloadSegmentsFull()` fills from the first index by incrementing a template until the end (stops after 3 consecutive failures); HLS downloads via the complete playlist.
+  - Download routing: direct (mp4/webm/ogg)→chrome.downloads; HLS→fetch m3u8/AES-128 decrypt/merge segments→Blob (segments concatenated in index order to avoid concurrency races); blob(MSE)→best-effort fMP4 (buffered window only, toast clearly says it's incomplete; auto-retries once via `vdl:ensure-mse` when the hook doesn't respond).
+  - **Layout fix**: media cards now show "thumbnail + title" on top and the Download row full-width at the bottom (`.vdl-media-bar`); redundant select removed; resolution/stream type shown as badges (`.vdl-badge2/3`); Rename moved into the menu.
+  - Shadow-DOM dark UI, inline CSS (`VdlCSS`), draggable, Toast, settings modal. **The bottom-right floating button (`.vdl-handle` FAB) has been removed** — the panel now opens from the toolbar icon.
+- `main-hook.js` (MAIN world): hooks `window.fetch` + `XMLHttpRequest.open` to intercept `videoplayback` (only `range=` requests) and generic `.m3u8/.mpd/.ts/.m4s/.mp4/.webm/.mov` requests; hooks `SourceBuffer.appendBuffer` to accumulate MSE and answers `vdl:mse-get`/`vdl:mse-ping`.
+- `mse-inject.js` (isolated, document_start): injects `main-hook.js` into the MAIN world (fallback complementing the manifest-declared MAIN script, sharing the `__VDL_MAIN_HOOK__` guard).
+- `icons/`: 16/32/48/128.
+- `README.md`: bilingual Traditional Chinese / English (features, limitations, installation, usage, architecture).
+
+## Known limitations
+- **Complete YouTube download requires "playing a few seconds first"** (let the player issue chunk requests; items appear only after a signed URL is captured) — downloading immediately on panel open may not have caught one yet.
+- If the page player saved a `fetch` reference before document_start (rare), capture may be missed → not seen so far.
+- Multiple qualities: one item per captured chunk base (Video/Audio classification); adaptive audio/video are separate files (no mux yet).
+- Pure MSE without a playlist and with non-numeric segment names (e.g. random UUIDs) cannot predict unrequested segments — use the HLS playlist item for the full file instead.
+- The S-ABR control endpoint being mistaken for a stream is low risk (no-`range` filtered out); still no automatic "downloaded file too small" alert (could add a `chrome.downloads.onChanged` size check).
+- DASH `.mpd` and SAMPLE-AES are still unsupported; `SubtleCrypto` requires a secure context.
+
+## Pending: Keison-5741 to test (report back results)
+1. chrome://extensions → Reload the extension → **F5** on a YouTube watch page.
+2. Click the extension icon to open the panel, **play the video for 5–10 seconds**.
+3. Items tagged `VID` (Video) / `AUD` (Audio) should appear; click Download on `VID`.
+4. Confirm: (a) panel layout looks normal; (b) the downloaded file is **complete and playable** (tens of MB, not 133KB).
+5. If still a tiny file/403 → open DevTools Console and paste back the `[VDL-NET]`/`[VDL]` logs and Downloads status, and I'll fix it.
+
+## Dead ends (recorded)
+- **MSE capture of the full video**: YouTube's sliding buffer window makes this impossible in principle → abandoned.
+- **Deciphering signatureCipher (ytdl-core style)**: 2026 signatures use HMAC, markers are dead → abandoned (switched to network interception).
+- **S-ABR manifest parsing**: private Umpire binary protocol, high blind-implementation risk → abandoned (switched to network interception).
+- `content.css` fetched via fetch / `querySelector` through shadow DOM / isolated-world `SourceBuffer` patching → all fixed previously.
