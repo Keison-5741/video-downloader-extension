@@ -548,6 +548,77 @@
     return best;
   }
 
+  // ---- TS timestamp rewrite: many HLS origins reset PTS/DTS/PCR per segment;
+  // concatenating as-is makes players (esp. QuickTime) report only the first
+  // segment's duration. Shift every timestamp by the cumulative playlist
+  // duration so the merged file has one continuous timeline.
+  const TS_PCR_HZ = 90000;
+  function readTsTs(bytes, off) {
+    // 33-bit timestamp at off (5 bytes) -> integer ticks (90kHz). JS bitwise
+    // ops are 32-bit, so assemble with exact double multiplication instead.
+    if (off + 5 > bytes.length) return null;
+    const top = (bytes[off] & 0x0e) >> 1;        // bits 32..30
+    const mid1 = bytes[off + 1];                  // bits 29..22
+    const mid2 = (bytes[off + 2] & 0xfe) >> 1;    // bits 21..15
+    const mid3 = bytes[off + 3];                  // bits 14..7
+    const low = (bytes[off + 4] & 0xfe) >> 1;     // bits 6..0
+    return top * 1073741824 + mid1 * 4194304 + mid2 * 32768 + mid3 * 128 + low;
+  }
+  function writeTsTs(bytes, off, val) {
+    const v = Math.floor(val) % 8589934592;       // modulo 2^33
+    const prefix = (bytes[off] >> 4) & 0x7;
+    bytes[off] = (prefix << 4) | ((Math.floor(v / 1073741824) % 8) << 1) | 1;
+    bytes[off + 1] = Math.floor(v / 4194304) % 256;
+    bytes[off + 2] = ((Math.floor(v / 32768) % 128) << 1) | 1;
+    bytes[off + 3] = Math.floor(v / 128) % 256;
+    bytes[off + 4] = ((v % 128) << 1) | 1;
+  }
+  function shiftTsTimestamps(bytes, deltaTicks) {
+    // deltaTicks: 90kHz ticks to add to PTS/DTS/PCR of every packet.
+    if (!deltaTicks) return bytes;
+    const out = new Uint8Array(bytes);
+    for (let p = 0; p + 188 <= out.length; p += 188) {
+      if (out[p] !== 0x47) continue;
+      const afc = (out[p + 3] >> 4) & 0x3;
+      if (afc === 0) continue;
+      let off = p + 4;
+      if (afc === 2 || afc === 3) {
+        const afl = out[off];
+        if (afl >= 7 && (out[off + 1] & 0x10)) {
+          // PCR: 6 bytes = 33-bit base (90kHz) + 6 reserved + 9-bit ext (27MHz).
+          // Reuse the PTS codec for the base (same bit layout), keep ext unchanged:
+          // byte0 of the 5-byte group carries no prefix here, so build via temp.
+          const pcr = out.subarray(off + 2, off + 8);
+          const base = readTsTs(pcr, 0);
+          if (base != null) {
+            const tmp = new Uint8Array(5);
+            tmp.set(pcr.subarray(0, 5));
+            writeTsTs(tmp, 0, base + deltaTicks);
+            out.set(tmp, off + 2);
+          }
+        }
+        off += 1 + afl;
+      }
+      if (afc === 1 || afc === 3) {
+        if (off + 9 > p + 188) continue;
+        if (out[off] !== 0 || out[off + 1] !== 0 || out[off + 2] !== 1) continue;
+        const flags = out[off + 7] || 0;
+        const hasPts = flags & 0x80, hasDts = flags & 0x40;
+        let hdr = off + 9;
+        if (hasPts) {
+          const pts = readTsTs(out, hdr);
+          if (pts != null) writeTsTs(out, hdr, pts + deltaTicks);
+          hdr += 5;
+        }
+        if (hasDts) {
+          const dts = readTsTs(out, hdr);
+          if (dts != null) writeTsTs(out, hdr, dts + deltaTicks);
+        }
+      }
+    }
+    return out;
+  }
+
   async function downloadHls(item, quality, onProgress) {
     const playlist = await loadHls(item, quality);
     diag("hls-loaded", { url: redactUrl(item.url), isMaster: playlist.isMaster, segments: playlist.segments.length, mediaSeq: playlist.mediaSeq || 0, keyMethod: playlist.key ? playlist.key.method : null, hasIv: !!(playlist.key && playlist.key.iv) });
@@ -584,6 +655,13 @@
     }
     const segParts = new Array(n);
     let doneCount = 0;
+    let tsOffsetTicks = 0;
+    const applyTsShift = (bytes, seg) => {
+      if (!isTs) return bytes;
+      const shifted = tsOffsetTicks ? shiftTsTimestamps(bytes, tsOffsetTicks) : bytes;
+      tsOffsetTicks += Math.round(((seg && seg.duration) || 0) * TS_PCR_HZ);
+      return shifted;
+    };
     try {
       if (writer) {
         // Sequential fetch+write keeps playlist order on disk.
@@ -592,13 +670,14 @@
           let bytes = await fetchBytes(seg.uri);
           const k = await getKey(seg);
           if (k) bytes = await aesDecrypt(bytes, k.key, k.iv);
+          bytes = applyTsShift(bytes, seg);
           await writer.write(bytes);
           totalBytes += bytes.byteLength;
           onProgress(++doneCount, n);
           if (doneCount % 100 === 0) diag("hls-progress", { done: doneCount, total: n, bytes: totalBytes });
         }
         await writer.close();
-        diag("hls-stream-saved", { segments: n, bytes: totalBytes, ext });
+        diag("hls-stream-saved", { segments: n, bytes: totalBytes, ext, tsOffsetTicks });
         return { blob: null, ext, mime, bytes: totalBytes, streamed: true };
       }
       await mapPool(segs, 4, async (seg, i) => {
@@ -610,6 +689,15 @@
         onProgress(++doneCount, n);
         if (doneCount % 100 === 0) diag("hls-progress", { done: doneCount, total: n, bytes: totalBytes });
       });
+      // Blob fallback: apply shifts in playlist order after ordered fetch.
+      if (isTs) {
+        let acc = 0;
+        for (let i = 0; i < n; i++) {
+          if (acc && segParts[i]) segParts[i] = shiftTsTimestamps(segParts[i], acc);
+          acc += Math.round(((segs[i] && segs[i].duration) || 0) * TS_PCR_HZ);
+        }
+        tsOffsetTicks = acc;
+      }
     } catch (e) {
       if (writer) { try { await writer.abort(); } catch (_) {} }
       throw e;
