@@ -661,8 +661,27 @@
     }
   }
 
+  function abortRace(signal) {
+    return new Promise((_, rej) => {
+      if (signal && signal.aborted) {
+        const e = new Error("已取消下載");
+        e.name = "AbortError";
+        rej(e);
+        return;
+      }
+      if (!signal) return;
+      signal.addEventListener("abort", () => {
+        const e = new Error("已取消下載");
+        e.name = "AbortError";
+        rej(e);
+      }, { once: true });
+    });
+  }
+
   async function downloadHls(item, quality, onProgress, signal) {
-    const playlist = await loadHls(item, quality);
+    throwIfAborted(signal);
+    const playlist = await Promise.race([loadHls(item, quality), abortRace(signal)]);
+    throwIfAborted(signal);
     diag("hls-loaded", { url: redactUrl(item.url), isMaster: playlist.isMaster, segments: playlist.segments.length, mediaSeq: playlist.mediaSeq || 0, keyMethod: playlist.key ? playlist.key.method : null, hasIv: !!(playlist.key && playlist.key.iv) });
     if (!playlist.segments.length) throw new Error("no segments found");
     const first = playlist.segments[0].uri.split(/[?#]/)[0].toLowerCase();
@@ -822,9 +841,11 @@
     });
   }
 
-  async function downloadMse(item) {
+  async function downloadMse(item, signal) {
     diag("mse-download-start", { kind: item.kind, title: item.title });
+    throwIfAborted(signal);
     let res = await requestMse();
+    throwIfAborted(signal);
     diag("mse-result", { stats: res && res.stats ? res.stats : null, buffers: res && res.buffers ? res.buffers.length : 0 });
     let stats = res && res.stats ? res.stats : null;
     if (!stats) {
@@ -844,6 +865,7 @@
       return;
     }
     const base = baseName(item);
+    throwIfAborted(signal);
     tracks.forEach((ab, i) => {
       const blob = new Blob([ab], { type: "video/mp4" });
       const suffix = tracks.length > 1 ? "_" + (i + 1) : "";
@@ -927,11 +949,25 @@
     }
     if (item._progRow) item._progRow.classList.add("on");
   }
+  let activeAbort = null;
   function cancelDownload(item) {
-    const target = item._mirrorTo ? item._mirrorTo : item;
-    if (target._abort) target._abort.abort();
-    else if (item._abort) item._abort.abort();
-    diag("download-cancel-requested", { kind: target.kind });
+    // The AbortController lives on whichever item actually started the
+    // download (the HLS card when a blob/MSE card routes through HLS, and
+    // is created asynchronously after maybeLoadVariants). Resolve it from
+    // every possible owner plus the global active controller so ANY card's
+    // cancel button stops the download.
+    const controllers = new Set();
+    const push = (c) => { if (c) controllers.add(c); };
+    push(item && item._abort);
+    push(item && item._mirrorTo && item._mirrorTo._abort);
+    const owner = items.find((i) => i._mirrorTo === item);
+    push(owner && owner._abort);
+    push(activeAbort);
+    let aborted = 0;
+    controllers.forEach((c) => { try { c.abort(); aborted++; } catch (e) {} });
+    if (item) item._cancelRequested = true;
+    diag("download-cancel-requested", { kind: item && item.kind, global: !!activeAbort, aborted });
+    toast(aborted ? "正在取消下載…" : "找不到正在進行的下載（可能已完成）", !aborted);
   }
   function showProgressRow(item) {
     item._downloading = true;
@@ -988,6 +1024,7 @@
       item._downloading = true;
       const ac = new AbortController();
       item._abort = ac;
+      activeAbort = ac;
       setProgress(item, 0, "下載中 0%");
       downloadSegmentsFull(item, (cur, tot) => {
         const pct = Math.min(100, Math.round((cur / Math.max(tot, cur)) * 100));
@@ -997,11 +1034,25 @@
         saveBlob(r.blob, buildFilename(item, r.ext));
         toast("已下載整片（依清單/編號補齊） " + buildFilename(item, r.ext));
       }).catch((e) => { diag("segments-failed", { error: e.message }); toast(e.name === "AbortError" ? "已取消下載" : "整片下載失敗：" + e.message + "（若路徑非數字編號，請改用 HLS 清單項目）", e.name !== "AbortError"); })
-        .finally(() => { clearProgress(item); item._abort = null; });
+        .finally(() => { clearProgress(item); item._abort = null; if (activeAbort === ac) activeAbort = null; });
       return;
     }
     if (k === "blob") {
-      downloadMse(item);
+      const ac = new AbortController();
+      item._abort = ac;
+      activeAbort = ac;
+      item._downloading = true;
+      setProgress(item, 0, "下載中 0%（已緩衝）");
+      downloadMse(item, ac.signal).then(() => {
+        setProgress(item, 100, "下載中 100%（已緩衝）");
+      }).catch((e) => {
+        diag("mse-failed", { error: e.message });
+        if (e.name === "AbortError") toast("已取消下載");
+      }).finally(() => {
+        clearProgress(item);
+        item._abort = null;
+        if (activeAbort === ac) activeAbort = null;
+      });
       return;
     }
     if (k === "dash") {
@@ -1021,6 +1072,7 @@
       item._downloading = true;
       const ac = new AbortController();
       item._abort = ac;
+      activeAbort = ac;
       setProgress(item, 0, "下載中 0%");
       downloadHls(item, item.quality, (cur, tot) => {
         const pct = Math.round((cur / tot) * 100);
@@ -1032,6 +1084,7 @@
       }).catch((e) => { diag("hls-failed", { error: e.message }); toast(e.name === "AbortError" ? "已取消下載" : "Download failed: " + e.message, e.name !== "AbortError"); }).finally(() => {
         clearProgress(item);
         item._abort = null;
+        if (activeAbort === ac) activeAbort = null;
       });
       return;
     }
