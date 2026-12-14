@@ -1,1 +1,93 @@
-# video_downloader
+# Video Downloader
+
+[繁體中文](#繁體中文) | [English](#english)
+
+檢查頁面正在使用的影片與音訊串流（本地檔案、HLS、MP4/WebM 直連、YouTube 完整下載、MSE 直播串流），點一次即可下載完整檔案。可在下載選單改名、複製下載連結，或選擇每次下載先詢問儲存位置。
+
+Check what the page is playing and download it in one click so you can watch it anytime, even offline. Supports local files, HLS streams, direct MP4/WebM links, complete YouTube downloads, and MSE streams. Rename downloads, copy links, or choose to be asked where to save each file.
+
+> **注意 / Note:** 本工具僅供個人使用。請勿下載你不具權限的受版權保護內容。/ For personal use only. Please don't download copyrighted material you don't have rights to.
+
+---
+
+<a id="繁體中文"></a>
+
+## 功能特色
+
+- 🔍 **自動偵測頁面媒體** — 掃描當前頁面（及子框架）的 `<video>`/`<audio>`、Performance 資源與播放器實際請求的網路串流，列出可下載項目。
+- ⬇️ **HLS 串流整片下載** — 抓完整 `.m3u8` 播放清單、依序下載所有 segment 後合成為單一檔案（支援 AES-128 解密、CORS 由背景服務代抓）。也可只存 `.m3u8` 清單本身。
+- 🎬 **YouTube 完整下載** — 攔截播放器已請求且帶 `range=` 的簽名 `videoplayback` 網址，去掉 `range` 後以 `range=0-999999999` 補齊，透過瀏覽器下載功能一次抓完完整檔案（含 cookies）。需先在 YouTube 播放影片數秒，才攔截得到簽名網址。
+- 🧩 **MSE / 串流片段補抓** — 播放器請求過的 `.ts` / `.m4s` segment 會同目錄自動成群，下載時由起始編號往後自動補抓至片尾（連續失敗 3 次停止），不依賴緩衝量。純 MSE blob 則合併已緩衝片段匯出 MP4。
+- 📦 **直連媒體檔下載** — MP4 / WebM / OGG 等直連，經背景服務以 `chrome.downloads` 落盤。
+- 🛠️ **面板操作** — 暗色面板與工具列圖示開關（無懸浮鈕）、拖曳移動、畫質選擇（Auto / 指定畫質）、Rename 改名、複製 URL、儲存前詢問、檔名依頁面標題或 URL、設定儲存於 `chrome.storage.sync`。
+- 🔒 **繞過 CORS** — 網路請求交由背景 Service Worker 代為抓取，設定與偵測結果同步儲存。
+
+### 限制
+
+- YouTube 完整下載需**先播放幾秒**（讓播放器發出 chunk 請求，攔截到簽名網址後才產生可下項目）。
+- 複合式音訊＋視訊（adaptive 分檔）音影分兩檔，尚未自動合併（未做 mux）。
+- 純 MSE 無播放清單、且 segment 檔名非數字編號（如隨機 UUID）時，無法推測未請求片段 — 此時請改用 HLS 清單項目下載。
+- DASH（`.mpd`）、SAMPLE-AES 加密串流不支援。
+- 下載完整性取決於播放器已請求的片段與網路可達性；S-ABR / Umpire 私有協議不解析（採網路攔截方式取得完整檔，不逆向簽名／HMAC）。
+
+## 安裝
+
+1. 下載此專案整份資料夾。
+2. 開啟 `chrome://extensions`，開啟右上角「開發人員模式」。
+3. 點「載入未封裝項目」，選取本專案資料夾。
+4. 工具列會出現圖示；播放影片後點圖示開啟面板即可下載。
+
+## 使用方式
+
+1. 在任何頁面播放影片（HLS / MSE / MP4 / YouTube 皆可），讓播放器至少請求過幾段串流。
+2. 點工具列的 Video Downloader 圖示開啟面板，等待項目出現（HLS / MP4 / MSE / VID・AUD）。
+3. 選擇畫質（若為 HLS）後點該卡片的 **Download**；點右側小箭頭可選「下載時詢問位置」、Rename 改名、複製 URL。
+4. 等待下載完成，檔案依設定存入瀏覽器下載資料夾。
+
+如點擊只看到空白清單：請先播放影片數秒再開啟面板，或點面板下方「Force detection」重新掃描。
+
+---
+
+<a id="english"></a>
+
+## Features
+
+- 🔍 **Auto-detect page media** — Scans the current page (and all frames) for `<video>`/`<audio>`, Performance resources, and the stream requests the player actually makes.
+- ⬇️ **Complete HLS download** — Fetches the full `.m3u8` playlist, downloads every segment in order, and merges them into a single file (supports AES-128 decryption; CORS handled by the background worker). You can also save just the `.m3u8` playlist.
+- 🎬 **Complete YouTube download** — Captures the signed `videoplayback` URLs the player requested (those with `range=`), strips `range`, then replays with `range=0-999999999` to get the whole file in one go through `chrome.downloads` (with cookies). Play the video for a few seconds first so a signed URL gets captured.
+- 🧩 **MSE / segment completion** — Requested `.ts` / `.m4s` segments are grouped by directory; on download it fills missing segments by incrementing the numeric index until the end (stops after 3 consecutive failures), independent of how much is buffered. Pure MSE blobs are exported as merged MP4 from buffered chunks.
+- 📦 **Direct media files** — MP4 / WebM / OGG direct links downloaded via the background worker with `chrome.downloads`.
+- 🛠️ **Panel controls** — Dark panel toggled from the toolbar (no floating button), drag to move, quality picker (Auto/manual), rename, copy URL, ask-where-to-save, filename from page title or URL — settings stored in `chrome.storage.sync`.
+- 🔒 **CORS bypass** — Network fetches are proxied through the background Service Worker.
+
+### Limitations
+
+- YouTube complete download requires **playing for a few seconds** first, so the player issues chunk requests and a signed URL can be captured.
+- Adaptive separate audio/video tracks are downloaded as separate files (no automatic muxing yet).
+- Pure MSE without a playlist and with non-numeric segment names (e.g. random UUIDs) can't predict unrequested segments — use the HLS playlist item instead.
+- DASH (`.mpd`) and SAMPLE-AES encrypted streams are not supported.
+- Completeness depends on segments the player has requested and network reachability. The private S-ABR / Umpire protocol is not parsed (this extension uses network interception rather than reversing signatures/HMAC).
+
+## Installation
+
+1. Download this whole project folder.
+2. Open `chrome://extensions` and enable "Developer mode" (top right).
+3. Click "Load unpacked" and select this project folder.
+4. The toolbar icon will appear. Play a video, then click the icon to open the panel and download.
+
+## Usage
+
+1. Play a video on any page (HLS / MSE / MP4 / YouTube) so the player requests at least a few segments.
+2. Click the Video Downloader toolbar icon to open the panel and wait for items to appear (HLS / MP4 / MSE / VID・AUD).
+3. Pick a quality (for HLS), then click **Download** on a card. Use the small arrow menu for "ask where to save", Rename, or Copy URL.
+4. Wait for the download to finish — files land in your browser's download folder per your settings.
+
+If the list is empty, play the video for a few seconds, then open the panel — or click "Force detection" at the bottom of the panel to rescan.
+
+---
+
+## 技術架構 / Architecture
+
+Manifest V3 Chrome 擴充功能：`manifest.json`（宣告 MAIN world `main-hook.js` 與 `web_accessible_resources`）→ `mse-inject.js`（isolated world 注入主世界 hook）→ `main-hook.js`（MAIN world：hook `fetch`/`XHR` 攔截媒體請求、hook `SourceBuffer.appendBuffer` 攔截 MSE）→ `content.js`（偵測、解析 m3u8、AES-128 解密、Shadow DOM 暗色面板 UI）→ `background.js`（Service Worker：`chrome.downloads` 下載、代抓回 base64 繞 CORS、狀態儲存）。
+
+A Manifest V3 Chrome extension: `manifest.json` (declares the MAIN-world `main-hook.js` + `web_accessible_resources`) → `mse-inject.js` (injects the main-world hook from the isolated world) → `main-hook.js` (MAIN world: hooks `fetch`/`XHR` for media requests and `SourceBuffer.appendBuffer` for MSE) → `content.js` (detection, m3u8 parsing, AES-128 decrypt, dark Shadow-DOM panel) → `background.js` (Service Worker: `chrome.downloads`, CORS-proxy fetch as base64, state storage).
