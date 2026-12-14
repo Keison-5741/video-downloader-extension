@@ -49,7 +49,7 @@
 .vdl-x { position: absolute; top: 10px; right: 10px; background: none; border: none; color: var(--vdl-mute); cursor: pointer; font-size: 16px; line-height: 1; }
 .vdl-x:hover { color: var(--vdl-text); }
 .vdl-empty { text-align: center; color: var(--vdl-mute); padding: 28px 12px; font-size: 13px; }
-.vdl-media { background: var(--vdl-card); border: 1px solid var(--vdl-border); border-radius: 12px; overflow: hidden; }
+.vdl-media { background: var(--vdl-card); border: 1px solid var(--vdl-border); border-radius: 12px; overflow: hidden; flex: 0 0 auto; }
 .vdl-media-body { display: flex; gap: 12px; padding: 12px 12px 8px; }
 .vdl-thumb { position: relative; width: 168px; height: 94px; flex: 0 0 auto; border-radius: 8px; background: var(--vdl-thumb) center/cover no-repeat; overflow: hidden; }
 .vdl-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
@@ -400,9 +400,12 @@
     ytStreamSeen[base] = true;
     diag("yt-stream-capture", { url: redactUrl(base) });
     let kind = "mp4", tag = "STREAM", label = "Stream";
+    let itag = "", mime = "";
     try {
       const qi = base.indexOf("?");
       const q = qi >= 0 ? base.slice(qi + 1) : "";
+      itag = (q.match(/[?&]itag=([^&]+)/) || [])[1] || "";
+      mime = (q.match(/[?&]mime=([^&]+)/) || [])[1] || "";
       const ms = (q.match(/[?&]ms=([^&]+)/) || [])[1] || "";
       const mm = (q.match(/[?&]mm=([^&]+)/) || [])[1] || "";
       const isAudio = /au/.test(ms) && !/vi/.test(ms);
@@ -411,11 +414,15 @@
       else if (isVideo) { tag = "VID"; label = "Video"; }
       if (!isAudio && mm.indexOf("webm") !== -1) kind = "webm";
     } catch (e) {}
-    const id = hashStr(base);
+    // Signed URLs rotate every few seconds; key the item on itag (+ mime
+    // family) so a refreshed signature updates the existing card instead
+    // of spawning a duplicate.
+    const id = hashStr("yt:" + (itag || base) + ":" + (mime || tag));
     const existing = items.find((i) => i.id === id);
     const title = ytMeta.title || document.title || "YouTube";
     const ext = kind === "webm" ? "webm" : (tag === "AUD" ? "m4a" : "mp4");
     if (existing) {
+      existing.url = base;
       existing.tag = tag; existing.label = label; existing.kind = kind; existing.ext = ext;
       existing.title = title; existing.duration = ytMeta.duration || existing.duration;
     } else {
