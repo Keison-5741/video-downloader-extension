@@ -44,6 +44,31 @@ async function fetchAsBase64(url, referer) {
   };
 }
 
+async function fetchRangeAsBase64(url, referer, start, end) {
+  const headers = { Range: "bytes=" + start + "-" + end };
+  if (referer) headers.Referer = referer;
+  const res = await fetch(url, { credentials: "include", cache: "no-store", headers });
+  if (!res.ok) {
+    return { ok: false, status: res.status, error: "HTTP " + res.status };
+  }
+  let total = null;
+  const cr = res.headers.get("content-range");
+  if (cr) {
+    const m = /bytes\s+(\d+)-(\d+)\/(\d+)/.exec(cr);
+    if (m) total = parseInt(m[3], 10);
+  }
+  const buf = await res.arrayBuffer();
+  if (!buf.byteLength) return { ok: false, error: "empty range" };
+  return {
+    ok: true,
+    status: res.status,
+    contentType: res.headers.get("content-type") || "",
+    base64: bufferToBase64(buf),
+    bytes: buf.byteLength,
+    total
+  };
+}
+
 const DIAG_KEY = "vdl:diag";
 const DIAG_MAX = 300;
 let diagLines = null;
@@ -149,6 +174,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       try {
         const r = await fetchAsBase64(msg.url, msg.referer);
+        sendResponse({ ok: true, result: r });
+      } catch (e) {
+        sendResponse({ ok: true, result: { ok: false, error: String(e && e.message || e) } });
+      }
+    })();
+    return true;
+  }
+
+  if (msg.type === "vdl:fetch-range") {
+    (async () => {
+      try {
+        const r = await fetchRangeAsBase64(msg.url, msg.referer, msg.start, msg.end);
         sendResponse({ ok: true, result: r });
       } catch (e) {
         sendResponse({ ok: true, result: { ok: false, error: String(e && e.message || e) } });

@@ -4,6 +4,7 @@
   window.__VDL_LOADED__ = true;
 
   const MAX_ITEMS = 30;
+  const YT_STREAM_CHUNK = 2 * 1024 * 1024;
   const MEDIA_RE = /\.(mp4|m4v|webm|ogv|ogg|oga|m3u8|mpd|ts|m4s|mov)(\?|#|$)/i;
 
   const VdlCSS = `
@@ -411,12 +412,11 @@
 
   function ytStreamDownloadUrl(base) {
     if (!base) return base;
-    // Strip sq (segment index) and any existing range so the whole file is
-    // fetched in one request; googlevideo returns only one chunk otherwise
-    // (31-byte payloads seen in diagnostics).
+    // Strip sq (segment index) and any existing range; the background will
+    // issue explicit Range requests for the chunks we want.
     let u = base.replace(/[?&]sq=[^&]*/, "").replace(/[?&]range=[^&]*/, "");
     if (u.indexOf("?") === -1) u += "?";
-    return u + "&range=0-999999999";
+    return u;
   }
 
   function addYtStreamUrl(base) {
@@ -478,8 +478,10 @@
   function addCapturedUrl(url) {
     if (!url || netUrlSeen[url]) return;
     netUrlSeen[url] = true;
-    diag("net-capture", { url: redactUrl(url), kind: guessKind(url) });
     const kind = guessKind(url);
+    if (kind === "hls" || kind === "mp4" || kind === "webm" || kind === "ogg") {
+      diag("net-capture", { url: redactUrl(url), kind });
+    }
     if (kind === "hls") {
       makeItem(url, null, "network");
       const it = items.find((i) => i.url === url);
@@ -528,6 +530,43 @@
     const r = await sendBg({ type: "vdl:fetch-url", url, referer: location.href.split(/[?#]/)[0] });
     if (!r || !r.result) return { ok: false, error: r && r.error };
     return r.result;
+  }
+
+  async function fetchRange(url, start, end) {
+    const r = await sendBg({ type: "vdl:fetch-range", url, referer: location.href.split(/[?#]/)[0], start, end });
+    if (!r || !r.result) return { ok: false, error: r && r.error };
+    return r.result;
+  }
+
+  async function fetchYtStreamBytes(url, signal) {
+    const base = ytStreamDownloadUrl(url);
+    const first = await fetchRange(base, 0, YT_STREAM_CHUNK - 1);
+    if (!first || !first.ok) throw new Error("yt stream fetch failed: " + ((first && first.error) || "unknown"));
+    const total = (first.total != null ? first.total : first.bytes) || 0;
+    if (!total) throw new Error("yt stream fetch returned no size");
+    throwIfAborted(signal);
+    const chunks = [];
+    if (first.bytes > 0) chunks.push(b64ToBytes(first.base64));
+    let start = first.bytes;
+    while (start < total) {
+      throwIfAborted(signal);
+      const end = Math.min(total - 1, start + YT_STREAM_CHUNK - 1);
+      const r = await fetchRange(base, start, end);
+      if (!r || !r.ok) throw new Error("yt stream fetch failed: " + ((r && r.error) || "unknown"));
+      const chunk = b64ToBytes(r.base64);
+      if (!chunk || !chunk.length) throw new Error("yt stream chunk is empty");
+      chunks.push(chunk);
+      start = end + 1;
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) {
+      if (off + c.length > out.length) throw new Error("yt stream chunk overflow");
+      out.set(c, off);
+      off += c.length;
+    }
+    if (off !== total) throw new Error("yt stream short read");
+    return out;
   }
 
   function parseAttrs(s) {
@@ -1144,7 +1183,7 @@
       item._abort = ac;
       activeAbort = ac;
       setProgress(item, 0, "下載中 0%");
-      fetchBytes(ytStreamDownloadUrl(item.url)).then((b) => {
+      fetchYtStreamBytes(item.url, ac.signal).then((b) => {
         throwIfAborted(ac.signal);
         if (!b || !b.length) throw new Error("空回應（可能已過期，重新播放幾秒再試）");
         diag("yt-stream-downloaded", { bytes: b.length, ext, file: buildFilename(item, ext) });

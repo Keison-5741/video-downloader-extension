@@ -25,7 +25,7 @@
 - 頁面（MAIN world）在 `mse-inject.js` 內 hook `window.fetch` + `XMLHttpRequest.open`，攔截任何含 `videoplayback` 的請求（range 為選填；S-ABR control endpoint 不含 videoplayback，自動被過濾掉）。
 - 去掉 `range=` 參數得到「該 format 的 base 網址」（已含簽名），`postMessage` → content。
 - content 端 `addYtStreamUrl()` 建立 item（依 URL 的 `ms=`/`mm=` 參數分類 Video/Audio）。
-- 下載時 `ytStreamDownloadUrl()` 對 base 補 `&range=0-999999999`，走 background `chrome.downloads`（串流落盤、含 cookies）→ **下完整檔**。
+- 下載時 `ytStreamDownloadUrl()` 對 base 去除 `sq=` 與舊 `range=`，background 以 Range 分塊抓取（2 MB），組裝後以 data URL 交回 `chrome.downloads`（背景下載中）→ **下完整檔**。
 - 優點：**免疫混淆/協議改版**（不解析 player.js、不算 HMAC），只複用頁面已成功的簽名網址。
 - 取影片標題/時長：content 端 `readYtPlayerResponse()` 從 `<script>` 內的 `ytInitialPlayerResponse` 解析（已實測可正確取出 title/lengthSeconds）。
 
@@ -33,11 +33,11 @@
 - ✅ 抓取真實 YouTube watch 頁（dQw4w9WgXcQ），`readYtPlayerResponse` 邏輯正確解析出 title、formats(1)+adaptive(26)、progressive itag18 含 signatureCipher。
 - ✅ 取得 player.js（`/s/player/.../base.js`，~3MB）；**確認 ytdl-core markers 已失效**（`decipher marker present: false`）。
 - ✅ S-ABR endpoint：無 Referer=403；加 `Referer` 回 200 + 96-byte Umpire manifest（解出巢狀 base64→protobuf，內含 videoId+40-byte token）。
-- ⚠️ **未能在本環境完整下出可播放檔**：此環境無 Chrome、拿不到「頁面實際发出的 format chunk 簽名網址」來驗證 `range=0-999999999` 回放。此步**需 Keison-5741 在 Chrome 實測 30 秒確認**（見下）。
+- ⚠️ **未能在本環境完整下出可播放檔**：此環境無 Chrome、拿不到「頁面實際发出的 format chunk 簽名網址」來驗證 Range 分塊抓取（`vdl:fetch-range`）的完整檔案。此步**需 Keison-5741 在 Chrome 實測 30 秒確認**（見下）。
 
 ## 已完成內容（專案 `/data/projects/video_downloader/`，GitHub：`Keison-5741/video_downloader`）
 - `manifest.json`：MV3，`downloads/storage/activeTab/tabs/scripting` + `<all_urls>`；content scripts：`main-hook.js`(MAIN world, document_start) + `content.js`(document_idle)，皆 `all_frames`；並宣告 `web_accessible_resources: ["main-hook.js"]` 讓 `mse-inject.js` 注入在嚴格 CSP 下也能載入。
-- `background.js`(SW)：`vdl:download-url`(chrome.downloads, 清洗檔名/saveAs/uniquify)、`vdl:fetch-url`(代抓回 base64, 繞 CORS)、`vdl:get/set-state`、`vdl:ensure-mse`(重註冊 MAIN-world hook)；`action.onClicked` toggle（含 script 補注入）；`onInstalled`/`onStartup` 呼叫 `ensureMainHook()`。**已移除**失效的 `registerContentScripts`→`mse-hook.js` 註冊（該檔不存在，靜默失敗）。
+- `background.js`(SW)：`vdl:download-url`(chrome.downloads, 清洗檔名/saveAs/uniquify)、`vdl:fetch-url`(代抓回 base64, 繞 CORS)、`vdl:fetch-range`(Range 分塊抓取)、`vdl:get/set-state`、`vdl:ensure-mse`(重註冊 MAIN-world hook)；`action.onClicked` toggle（含 script 補注入）；`onInstalled`/`onStartup` 呼叫 `ensureMainHook()`。**已移除**失效的 `registerContentScripts`→`mse-hook.js` 註冊（該檔不存在，靜默失敗）。
 - `content.js`：
   - 偵測：`<video>/<audio>` + `performance` 資源 + MutationObserver + 4s 輪詢；分類 blob/hls/mp4/webm/dash/ogg/m4s/ts。
   - **YouTube 網路攔截**：`isYouTubeWatchPage` / `readYtPlayerResponse` / `refreshYtMeta` / `addYtStreamUrl` / `ytStreamDownloadUrl`；`init` 監聽 `vdl:net-url`（YouTube 走 `addYtStreamUrl`，其餘交 `addCapturedUrl`）。
@@ -97,7 +97,7 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
 - In the MAIN world (`mse-inject.js`), hook `window.fetch` + `XMLHttpRequest.open` and intercept any request containing `videoplayback` (range is optional; the S-ABR control endpoint is filtered out automatically).
 - Strip `range=` to get that format's base URL (already signed), then `postMessage` → content script.
 - The content script's `addYtStreamUrl()` creates an item (classifying Video/Audio from the URL's `ms=`/`mm=` parameters).
-- On download, `ytStreamDownloadUrl()` appends `&range=0-999999999` to the base and goes through the background's `chrome.downloads` (streamed to disk, with cookies) → **complete file**.
+- On download, `ytStreamDownloadUrl()` strips `sq=`/old `range=`; the background fetches the file in 2 MB Range chunks, assembles the bytes, then hands a data URL to `chrome.downloads` (download starts in the background) → **complete file**.
 - Advantage: **immune to obfuscation/protocol changes** (no player.js parsing, no HMAC computation) — it only reuses signed URLs the page already succeeded with.
 - Title/duration: the content script's `readYtPlayerResponse()` parses `ytInitialPlayerResponse` inside `<script>` tags (verified to correctly extract title/lengthSeconds).
 
@@ -105,11 +105,11 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
 - ✅ Fetched a real YouTube watch page (dQw4w9WgXcQ); `readYtPlayerResponse` logic correctly parsed title, formats(1)+adaptive(26), and progressive itag18 containing signatureCipher.
 - ✅ Retrieved player.js (`/s/player/.../base.js`, ~3MB); **confirmed ytdl-core markers are dead** (`decipher marker present: false`).
 - ✅ S-ABR endpoint: 403 without Referer; 200 + 96-byte Umpire manifest with `Referer` (decoded nested base64→protobuf containing videoId + 40-byte token).
-- ⚠️ **Could not produce a playable file in this environment**: no Chrome here, so no real "format chunk signed URLs issued by the page" to verify `range=0-999999999` replay. **Keison-5741 needs to confirm in Chrome for ~30 seconds** (see below).
+- ⚠️ **Could not produce a playable file in this environment**: no Chrome here, so no real "format chunk signed URLs issued by the page" to verify the Range-chunked fetch (`vdl:fetch-range`). **Keison-5741 needs to confirm in Chrome for ~30 seconds** (see below).
 
 ## Completed work (project `/data/projects/video_downloader/`, GitHub: `Keison-5741/video_downloader`)
 - `manifest.json`: MV3, `downloads/storage/activeTab/tabs/scripting` + `<all_urls>`; content scripts: `main-hook.js` (MAIN world, document_start) + `content.js` (document_idle), both `all_frames`; also declares `web_accessible_resources: ["main-hook.js"]` so `mse-inject.js` injection works under strict CSP.
-- `background.js` (SW): `vdl:download-url` (chrome.downloads, sanitized filename/saveAs/uniquify), `vdl:fetch-url` (fetch proxied as base64, bypassing CORS), `vdl:get/set-state`, `vdl:ensure-mse` (re-registers the MAIN-world hook); `action.onClicked` toggle (with script re-injection fallback); `ensureMainHook()` on `onInstalled`/`onStartup`. **Removed** the dead `registerContentScripts`→`mse-hook.js` registration (file doesn't exist, failed silently).
+- `background.js` (SW): `vdl:download-url` (chrome.downloads, sanitized filename/saveAs/uniquify), `vdl:fetch-url` (fetch proxied as base64, bypassing CORS), `vdl:fetch-range` (Range-based chunk fetch), `vdl:get/set-state`, `vdl:ensure-mse` (re-registers the MAIN-world hook); `action.onClicked` toggle (with script re-injection fallback); `ensureMainHook()` on `onInstalled`/`onStartup`. **Removed** the dead `registerContentScripts`→`mse-hook.js` registration (file doesn't exist, failed silently).
 - `content.js`:
   - Detection: `<video>/<audio>` + `performance` resources + MutationObserver + 4s polling; classification blob/hls/mp4/webm/dash/ogg/m4s/ts.
   - **YouTube network interception**: `isYouTubeWatchPage` / `readYtPlayerResponse` / `refreshYtMeta` / `addYtStreamUrl` / `ytStreamDownloadUrl`; `init` listens for `vdl:net-url` (YouTube → `addYtStreamUrl`, everything else → `addCapturedUrl`).
