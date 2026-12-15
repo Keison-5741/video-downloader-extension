@@ -334,6 +334,7 @@
   let ytITLastTry = 0;
   let ytEnvCache = { key: "", env: null, pending: null, pendingKey: "" };
   let ytRespCache = { key: "", resp: null };
+  let ytLastSession = ""; // X-Playback-Session-Id seen on captured player requests
 
   // Drop any old ytStream items when the watch video changes (SPA nav) or
   // when a same-type stream supersedes them: YouTube rotates signed URLs
@@ -491,6 +492,7 @@
         via,
         sd: !!resp.streamingData,
         fmtN: all.length,
+        urlN: all.filter((x) => x.url).length,
         cipherN: all.filter((x) => x.signatureCipher).length,
         title: resp.videoDetails ? resp.videoDetails.title : null
       });
@@ -570,8 +572,27 @@
     return all.find((x) => x.itag === 18 && x.signatureCipher) || all.find((x) => x.signatureCipher) || null;
   }
 
+  function ytPlainUrlFormats(resp) {
+    // 2026-12 watch pages often embed a URL-STRIPPED response (fmtN>0,
+    // urlN=0, cipherN=0 — urls only exist at runtime). The LIVE window
+    // property can hold the refreshed response WITH plain urls; harvest
+    // those directly instead of waiting for net captures.
+    const sd = (resp && resp.streamingData) || {};
+    return (sd.formats || []).concat(sd.adaptiveFormats || [])
+      .filter((x) => x.url && String(x.url).indexOf("googlevideo") !== -1);
+  }
+
   async function trySolveSignatureCipher(resp) {
     const list = resp ? [resp] : collectYtPlayerResponses();
+    for (const v of list) {
+      const plain = ytPlainUrlFormats(v);
+      if (plain.length) {
+        diag("yt-plain-urls", { n: plain.length, itags: plain.slice(0, 10).map((x) => x.itag).join(",") });
+        ytSigState.done = true;
+        plain.slice(0, 6).forEach((f) => addYtStreamUrl(f.url, { meta: { itag: String(f.itag || ""), hasSig: true } }));
+        return;
+      }
+    }
     let fmt = null;
     for (const v of list) { fmt = findCipherFormat(v); if (fmt) break; }
     if (!fmt || !fmt.signatureCipher) return;
@@ -660,6 +681,7 @@
     if (!fullUrl || typeof fullUrl !== "string" || fullUrl.indexOf("googlevideo") === -1) return;
     if (/[?&]sabr=1(?:&|$)/.test(fullUrl)) return; // S-ABR control endpoint, not a media URL
     const meta = opts.meta || {};
+    if (meta.session) ytLastSession = meta.session;
     let itag = meta.itag || "", mime = meta.mime || "", ms = meta.ms || "", mm = meta.mm || "";
     if (!itag || !mime) {
       try {
@@ -703,12 +725,23 @@
     const id = hashStr("yt:" + (itag || fullUrl) + ":" + (mime || tag));
     pruneYtStreams(id, tag);
     ytStreamSeen.set(fullUrl, id);
-    diag("yt-stream-capture", { url: redactUrl(fullUrl), itag, tag, hasSig });
+    const qs = fullUrl.slice(fullUrl.indexOf("?") + 1);
+    const pv = (k2) => { const m2 = qs.match(new RegExp("[?&]" + k2 + "=([^&]*)")); return m2 ? m2[1].slice(0, 90) : ""; };
+    diag("yt-stream-capture", {
+      url: redactUrl(fullUrl), itag, tag, hasSig,
+      session: (meta.session || ytLastSession) ? "Y" : "N",
+      expire: pv("expire"), sq: pv("sq"), range: pv("range"),
+      pot: pv("pot") ? "Y" : "", otf: pv("otf") ? "Y" : "", gir: pv("gir") ? "Y" : "",
+      keepalive: pv("keepalive") ? "Y" : "", clen: pv("clen"),
+      sparams: pv("sparams"), lsparams: pv("lsparams"),
+      c: pv("c"), met: pv("met"), mv: pv("mv")
+    });
     const title = ytMeta.title || document.title || "YouTube";
     const ext = kind === "webm" ? "webm" : (tag === "AUD" ? "m4a" : "mp4");
     const existing = items.find((i) => i.id === id);
     if (existing) {
       existing.url = fullUrl;
+      if (meta.session) existing.session = meta.session;
       existing.pool = existing.pool || [];
       if (existing.pool.indexOf(fullUrl) === -1) existing.pool.push(fullUrl);
       existing.tag = tag; existing.label = label; existing.kind = kind; existing.ext = ext;
@@ -718,7 +751,7 @@
     } else {
       items.unshift({
         id, url: fullUrl, pool: [fullUrl], yt: true, ytStream: true, sigSolved: !!opts.solved,
-        tag, label, kind, ext, itag,
+        tag, label, kind, ext, itag, session: meta.session || ytLastSession,
         title, duration: ytMeta.duration || 0, thumb: captureYtThumb(),
         source: "youtube", quality: "auto", format: null, added: Date.now()
       });
@@ -854,17 +887,26 @@
     if (/video\/|audio\/|mp2t|octet-stream/.test(contentType || "")) return true;
     return false;
   }
+  function ytStripParams(u, drop) {
+    // String-level param removal: every other param keeps its raw encoding
+    // byte-for-byte (URLSearchParams re-serializes the whole query).
+    const qi = u.indexOf("?");
+    if (qi < 0) return u;
+    const parts = u.slice(qi + 1).split("&").filter((p) => drop.indexOf(p.split("=")[0]) === -1);
+    return u.slice(0, qi + 1) + parts.join("&");
+  }
   function ytRangeHeaderUrl(u) {
-    const x = new URL(u);
-    x.searchParams.delete("range");
-    x.searchParams.delete("sq");
-    return x.toString();
+    return ytStripParams(u, ["range", "sq"]);
   }
   function ytRangeQueryUrl(u, start, end) {
-    const x = new URL(u);
-    x.searchParams.set("range", start + "-" + end);
-    x.searchParams.delete("sq");
-    return x.toString();
+    const base = ytStripParams(u, ["range", "sq"]);
+    return base + (base.indexOf("?") === -1 ? "?" : "&") + "range=" + start + "-" + end;
+  }
+  function ytPageHeaders(session, range) {
+    const h = {};
+    if (range) h.Range = range;
+    if (session) h["X-Playback-Session-Id"] = session;
+    return h;
   }
   async function ytReadBody(res) {
     const buf = await res.arrayBuffer();
@@ -874,32 +916,36 @@
     const m = /bytes\s+\d+-\d+\/(\d+)/.exec(cr || "") || /bytes \*\/(\d+)/.exec(cr || "");
     return m ? (parseInt(m[1], 10) || 0) : 0;
   }
-  function ytSwRange(seed, start, end) {
-    return sendBg({ type: "vdl:fetch-range", url: ytRangeHeaderUrl(seed), referer: location.href.split(/[?#]/)[0], start, end });
+  function ytSwRange(seed, start, end, session) {
+    return sendBg({ type: "vdl:fetch-range", url: ytRangeHeaderUrl(seed), referer: location.href.split(/[?#]/)[0], start, end, session: session || "" });
   }
   function ytSwResult(r) {
     const rr = r && r.result;
-    if (!rr || !rr.ok) throw new Error((rr && (rr.error || (rr.status ? "HTTP " + rr.status : null))) || (r && r.error) || "sw fetch failed");
+    if (!rr || !rr.ok) {
+      let msg = (rr && (rr.error || (rr.status ? "HTTP " + rr.status : null))) || (r && r.error) || "sw fetch failed";
+      if (rr && rr.errorBody) msg += " | body=" + rr.errorBody;
+      throw new Error(msg);
+    }
     return rr;
   }
 
   // One probe request against a seed; returns {bytes,total,ct} or throws.
-  async function ytProbe(seed, strat, signal) {
+  async function ytProbe(seed, strat, signal, session) {
     if (strat === "sw") {
-      const rr = ytSwResult(await ytSwRange(seed, 0, YT_STREAM_CHUNK - 1));
+      const rr = ytSwResult(await ytSwRange(seed, 0, YT_STREAM_CHUNK - 1, session));
       const bytes = b64ToBytes(rr.base64);
       if (!ytMagicOk(bytes, rr.contentType)) throw new Error("probe not media (sw, " + bytes.length + "B)");
       return { bytes, total: rr.total || 0, ct: rr.contentType || "" };
     }
     if (strat === "page") {
-      const res = await fetch(ytRangeHeaderUrl(seed), { headers: { Range: "bytes=0-" + (YT_STREAM_CHUNK - 1) }, credentials: "omit", cache: "no-store", signal });
+      const res = await fetch(ytRangeHeaderUrl(seed), { headers: ytPageHeaders(session, "bytes=0-" + (YT_STREAM_CHUNK - 1)), credentials: "omit", cache: "no-store", signal });
       if (!res.ok) throw new Error("page range HTTP " + res.status);
       const { bytes, ct, cr } = await ytReadBody(res);
       if (!ytMagicOk(bytes, ct)) throw new Error("probe not media (page)");
       return { bytes, total: ytTotalFromCR(cr), ct };
     }
-    // query-range: no custom headers -> no preflight, works from any context
-    const res = await fetch(ytRangeQueryUrl(seed, 0, YT_STREAM_CHUNK - 1), { credentials: "omit", cache: "no-store", signal });
+    // query-range: only the (pre-flighted, ACARH-allowed) session header
+    const res = await fetch(ytRangeQueryUrl(seed, 0, YT_STREAM_CHUNK - 1), { headers: ytPageHeaders(session), credentials: "omit", cache: "no-store", signal });
     if (!res.ok) throw new Error("query range HTTP " + res.status);
     const { bytes, ct } = await ytReadBody(res);
     if (!bytes.length) throw new Error("query range empty");
@@ -907,17 +953,17 @@
     return { bytes, total: 0, ct };
   }
 
-  async function ytChunk(seed, strat, start, end, signal) {
+  async function ytChunk(seed, strat, start, end, signal, session) {
     if (strat === "sw") {
-      const rr = ytSwResult(await ytSwRange(seed, start, end));
+      const rr = ytSwResult(await ytSwRange(seed, start, end, session));
       const bytes = b64ToBytes(rr.base64);
       if (!bytes.length) throw new Error("chunk empty (sw)");
       return bytes;
     }
     const url = strat === "query" ? ytRangeQueryUrl(seed, start, end) : ytRangeHeaderUrl(seed);
     const init = strat === "query"
-      ? { credentials: "omit", cache: "no-store", signal }
-      : { headers: { Range: "bytes=" + start + "-" + end }, credentials: "omit", cache: "no-store", signal };
+      ? { headers: ytPageHeaders(session), credentials: "omit", cache: "no-store", signal }
+      : { headers: ytPageHeaders(session, "bytes=" + start + "-" + end), credentials: "omit", cache: "no-store", signal };
     const res = await fetch(url, init);
     if (!res.ok) throw new Error("chunk HTTP " + res.status);
     const { bytes } = await ytReadBody(res);
@@ -929,17 +975,18 @@
     const seeds = ytSeedOrder(item);
     if (!seeds.length) throw new Error("尚未攔截到 YT 串流網址（先播放影片幾秒再試）");
     const knownTotal = ytContentLength(item.itag);
+    const session = item.session || ytLastSession || "";
     const errors = [];
     for (const seed of seeds) {
       for (const strat of ["sw", "page", "query"]) {
         throwIfAborted(signal);
         let probe;
         try {
-          probe = await ytProbe(seed, strat, signal);
+          probe = await ytProbe(seed, strat, signal, session);
         } catch (e) {
           if (e.name === "AbortError") throw e;
           errors.push(strat + ": " + (e.message || e));
-          diag("yt-stream-probe-failed", { strat, seed: redactUrl(seed), error: String(e.message || e) });
+          diag("yt-stream-probe-failed", { strat, seed: redactUrl(seed), sess: session ? "Y" : "N", error: String(e.message || e) });
           continue;
         }
         try {
@@ -953,7 +1000,7 @@
             for (let s = done; s < total; s += YT_STREAM_CHUNK) ranges.push([s, Math.min(total - 1, s + YT_STREAM_CHUNK - 1)]);
             const rest = await mapPool(ranges, YT_PARALLEL, async ([s, e]) => {
               throwIfAborted(signal);
-              return ytChunk(seed, strat, s, e, signal);
+              return ytChunk(seed, strat, s, e, signal, session);
             });
             for (const b of rest) { parts.push(b); done += b.length; }
             onProgress && onProgress(done, total);
@@ -966,7 +1013,7 @@
               if (s >= 4294967296) break;
               let bytes;
               try {
-                bytes = await ytChunk(seed, "query", s, s + YT_STREAM_CHUNK - 1, signal);
+                bytes = await ytChunk(seed, "query", s, s + YT_STREAM_CHUNK - 1, signal, session);
               } catch (e) {
                 if (e.name === "AbortError") throw e;
                 if (/HTTP 400/.test(String(e.message || e))) break; // start >= EOF
@@ -994,11 +1041,11 @@
         } catch (e) {
           if (e.name === "AbortError") throw e;
           errors.push(strat + "/chunks: " + (e.message || e));
-          diag("yt-stream-chunks-failed", { strat, seed: redactUrl(seed), error: String(e.message || e) });
+          diag("yt-stream-chunks-failed", { strat, seed: redactUrl(seed), sess: session ? "Y" : "N", error: String(e.message || e) });
         }
       }
     }
-    throw new Error("YT 下載失敗（" + seeds.length + " 個候選網址 × 3 策略）：" + errors.slice(0, 4).join(" | "));
+    throw new Error("YT 下載失敗（" + seeds.length + " 個候選網址 × 3 策略, session:" + (session ? "Y" : "N") + "）：" + errors.slice(0, 4).join(" | "));
   }
 
   function parseAttrs(s) {
@@ -1916,9 +1963,15 @@
   // unconditional innerHTML rebuild would close open menus and rewire every
   // card continuously.
   let lastRenderSig = "";
+  function ytBlobHidden() {
+    // Signed stream cards supersede the passive MSE fragment card: showing
+    // both invites "why two files?" downloads. The blob item stays in
+    // `items` as the download fallback.
+    return isYouTubeWatchPage() && items.some((i) => i.ytStream) && items.some((i) => i.kind === "blob");
+  }
   function itemsSignature() {
     return [
-      open ? 1 : 0, helpVisible ? 1 : 0, premiumDismissed ? 1 : 0, items.length,
+      open ? 1 : 0, helpVisible ? 1 : 0, premiumDismissed ? 1 : 0, items.length, ytBlobHidden() ? 1 : 0,
       items.map((i) => [
         i.id, i.title, i.tag || "", i.kind, i.segCount || 0,
         i._downloading ? 1 : 0, i._progressPct || 0, i.sigSolved ? 1 : 0,
@@ -1940,15 +1993,17 @@
         '  <button class="vdl-x" data-close="premium" title="Dismiss">&#10005;</button>' +
         '</div>';
     }
-    if (!items.length) {
+    const hideBlob = ytBlobHidden();
+    const shown = hideBlob ? items.filter((i) => i.kind !== "blob") : items;
+    if (!shown.length) {
       html += '<div class="vdl-empty">No media detected yet.<br>Start playing the video, then use Force detection.</div>';
     }
-    items.forEach((it) => { html += mediaCard(it); });
+    shown.forEach((it) => { html += mediaCard(it); });
     html += helpCard();
     scrollEl.innerHTML = html;
 
     scrollEl.querySelectorAll("[data-close='premium']").forEach((b) => b.addEventListener("click", () => { premiumDismissed = true; render(); }));
-    items.forEach((it) => wireCard(it));
+    shown.forEach((it) => wireCard(it));
     if (helpVisible) scrollEl.querySelector(".vdl-help").style.display = "";
   }
 

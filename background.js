@@ -59,16 +59,20 @@ async function fetchAsBase64(url, referer) {
   };
 }
 
-async function fetchRangeAsBase64(url, referer, start, end) {
+async function fetchRangeAsBase64(url, referer, start, end, session) {
   const headers = { Range: "bytes=" + start + "-" + end };
   if (referer) headers.Referer = referer;
+  if (session) headers["X-Playback-Session-Id"] = session;
   const res = await swFetch(url, headers);
   if (!res.ok) {
     // 416 responses still carry the file size: bytes */TOTAL
     let total416 = null;
     const cr0 = res.headers.get("content-range");
     if (cr0) { const m0 = /bytes \*\/(\d+)/.exec(cr0); if (m0) total416 = parseInt(m0[1], 10); }
-    return { ok: false, status: res.status, total: total416, error: "HTTP " + res.status };
+    // googlevideo 403s often carry a short reason in the body — keep it for diag
+    let body = "";
+    try { body = (await res.text()).slice(0, 400); } catch (_) {}
+    return { ok: false, status: res.status, total: total416, errorBody: body, error: "HTTP " + res.status };
   }
   let total = null;
   const cr = res.headers.get("content-range");
@@ -212,7 +216,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "vdl:fetch-range") {
     (async () => {
       try {
-        const r = await fetchRangeAsBase64(msg.url, msg.referer, msg.start, msg.end);
+        const r = await fetchRangeAsBase64(msg.url, msg.referer, msg.start, msg.end, msg.session);
         sendResponse({ ok: true, result: r });
       } catch (e) {
         const host = (() => { try { return new URL(msg.url).hostname; } catch (_) { return "?"; } })();

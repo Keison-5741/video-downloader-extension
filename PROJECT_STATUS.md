@@ -277,3 +277,60 @@ Full range/CORS behavior matrix against a real signed URL for `dQw4w9WgXcQ` (7 c
 - **VID+AUD mux into one file**: the two cards still download separately (itag 18 progressive path remains the single-file option).
 - **>200MB picker path**: `showSaveFilePicker` is called after the fetch completes, so transient activation may have lapsed → best-effort, falls back to the data URL.
 - **Innertube ANDROID/IOS client combos**: 400 in offline probes, full client-argument sets not exhausted; the in-page same-origin + cookie variant should be more reliable — pending on-device diag.
+
+---
+
+## 第三輪（2026-12-15）：diag 實機回報 → 離線重現 → session binding 假說（v1.1.2）
+
+### Keison 實機 diag（12:27，macOS Chrome/159）
+
+三層階梯全接通：`yt-player-response via:"window"`（fmtN:31、cipherN:0、title ✓）——卡點①確認修復。
+但 NET hook 捕到 `itag=18, hasSig:true` 後，replay **2 seeds × 3 策略全死**：
+
+- `sw` → **HTTP 403**（SW 無 CORS，看到的是伺服器真拒绝）
+- `page` / `query` → Failed to fetch（= 無 ACAO 的 403）
+- fallback → MSE blob 2,840,378 B / bufferedEnd 13.26s（又是一個「碎片檔」）
+
+### 離線重現（同一支片 j0CJeGZMO34「臺灣的海底電纜」）
+
+1. **watch 頁的 `ytInitialPlayerResponse` 是 URL-stripped response**：fmtN=30、**urlN=0、cipherN=0** —— 30 個 format 一個 URL 都沒有，只剩 `serverAbrStreamingUrl`。這解釋了舊 diag 的 `fmt:false`/`fmt2:false`（不是 response 壞，是**這種片本來就沒有 per-format URL**）。
+2. itag 清單 137…399（含 AV1）**沒有 itag 18** → 實機捕到的 itag=18 是 **player runtime 發出的簽名 URL**，頁面靜態 response 裡不存在。
+3. innertube（帶完整 cookies）→ `UNPLAYABLE「必須重新載入頁面」`。
+4. **yt-dlp 2026.12.12 對同一支片 → 47 formats 全部有 URL**（https + m3u8_native + mhtml），http_headers 只有 UA/Accept/Accept-Language/Sec-Fetch-Mode（無 Referer/Cookie/Session）。
+
+### 矩陣測試（yt-dlp 發出的真實 URL，10 種組合）
+
+as-is+Range / rebuild+Range / rebuild+query / string-strip+query / ±Referer / mid-file → **全部 206/200、byte-identical**。
+`rebuild changed url? false` —— URL 無 range/sq，URLSearchParams round-trip 無損 → **「外掛重組弄壞 URL」理論死亡**。
+
+### 剩下的唯一系統性差異 → issuance-time session binding 假說
+
+同一類 URL，Node replay 全過、瀏覽器 replay 全 403。差別在**發行上下文**：
+
+- yt-dlp 的 URL：發行時**沒有** session header → replay 免 header 也過。
+- player 的 runtime URL：發行時在**播放 session 內**（googlevideo 的 ACARH 白名單特別收了 `X-Playback-Session-Id`，就是預期它會出現在 cross-origin 請求裡）→ 離開 header replay → **403**。
+
+此假說同時解釋 Rick Astley 那一輪的 cipher-era URL（頁面 render 時發行、無 session 綁定 → Node replay 過）。
+
+### v1.1.2 變更
+
+1. **main-hook**：fetch `init`/`Request` + XHR `setRequestHeader` 攔獲 `X-Playback-Session-Id` → `meta.session`（XHR 的 emitNet 從 open 移到 send，才看得到 headers）。
+2. **content**：`item.session` + 全域 `ytLastSession`；sw/page/query 三條 replay 路徑全部帶 session header。
+3. **ytRangeHeaderUrl / ytRangeQueryUrl → 字串級 strip**：byte 級保留其餘參數的原始編碼（URLSearchParams 會整條 query 重序列化）。實測：clean seed 剝完與原版 byte-identical；帶 range+sq 的 seed 也剝得乾淨。
+4. **background**：`!ok` 時取 response body 前 400 字（`errorBody`）→ googlevideo 的 403 拒絕原因直接進 diag。
+5. **capture diag 富參數**：expire/sq/range/pot/otf/gir/keepalive/clen/**sparams**/lsparams/c/met/mv/session —— `sparams` 會列出所有被簽名的參數名。
+6. **ytPlainUrlFormats**：live window response 若帶 URL 直接收編成卡（不必等 NET capture）。
+7. **render blob 去重**：有 ytStream 卡時隱藏 blob 碎片卡（修「為什麼兩個檔」）；blob item 留在 `items` 裡當 fallback。
+
+### 「為什麼下載拆成 2 個檔」
+
+blob 卡（MSE 被動攔截的滑動視窗碎片，2.8MB/13s）＋ VID 卡（完整串流）是**兩張獨立的卡、各按各的下載**；VID 卡 ladder 全死時又自動 fallback 再下一次 blob → 一次操作最多吐兩個檔。v1.1.2 之後面板只顯示 VID/AUD 卡。已知残余：DASH 片 VID+AUD 兩張卡仍是兩檔 —— 未來 mux（ffmpeg 合成）列為 TODO。
+
+### 實機測試步驟
+
+Reload 外掛 → 播 10–30 秒 → 按 VID 卡 Download → 匯出 diag。檢查點：
+
+- `yt-stream-capture` 的 `session:Y/N`、`sparams`、`pot`
+- `yt-stream-probe-failed` 的 `body=`（403 拒絕原因）與 `sess:Y/N`
+- `yt-stream-fetched` 的 `via`（哪條策略打通）
+- `yt-plain-urls`（live response 有沒有自帶 URL）

@@ -115,7 +115,30 @@
       if (!m) return "";
       try { return decodeURIComponent(m[1].replace(/\+/g, " ")); } catch (e) { return m[1]; }
     }
-    function emitNet(u) {
+    function hdrsToMap(h) {
+      var out = {};
+      try {
+        if (!h) return out;
+        if (typeof h.forEach === "function" && typeof h.entries === "function") {
+          h.forEach(function (v, k) { out[String(k).toLowerCase()] = String(v); });
+          return out;
+        }
+        if (Object.prototype.toString.call(h) === "[object Array]") {
+          for (var i = 0; i < h.length; i++) if (h[i] && h[i].length > 1) out[String(h[i][0]).toLowerCase()] = String(h[i][1]);
+          return out;
+        }
+        if (typeof h === "object") { for (var k in h) if (Object.prototype.hasOwnProperty.call(h, k)) out[k.toLowerCase()] = String(h[k]); }
+      } catch (e) {}
+      return out;
+    }
+    function sessionFrom(cands) {
+      for (var i = 0; i < cands.length; i++) {
+        var m = hdrsToMap(cands[i]);
+        for (var k in m) if (/playback[-_]?session/i.test(k)) return m[k];
+      }
+      return "";
+    }
+    function emitNet(u, session) {
       try {
         if (!u || typeof u !== "string" || u.indexOf("://") === -1) return;
         // Skip S-ABR control session URLs: the player tracks are delivered
@@ -139,7 +162,8 @@
             mime: qp(u, "mime"),
             sq: qp(u, "sq"),
             range: qp(u, "range"),
-            hasSig: /[?&]sig=[^&]/.test(u)
+            hasSig: /[?&]sig=[^&]/.test(u),
+            session: session || ""
           };
           window.postMessage({ type: "vdl:net-url", url: u, yt: true, meta: meta });
         } else {
@@ -150,14 +174,38 @@
     var origFetch = window.fetch;
     if (origFetch) {
       window.fetch = function () {
-        try { var a0 = arguments[0]; if (typeof a0 === "string") emitNet(a0); else if (a0 && a0.url) emitNet(a0.url); } catch (e) {}
+        try {
+          var a0 = arguments[0], a1 = arguments[1];
+          var u = typeof a0 === "string" ? a0 : (a0 && a0.url) || "";
+          // Capture the player's X-Playback-Session-Id: 2026-12 runtime-issued
+          // URLs may be bound to it server-side (issuance-time binding);
+          // replaying without the header 403s.
+          var sess = sessionFrom(a1 && a1.headers ? [a1.headers] : (a0 && a0.headers ? [a0.headers] : []));
+          if (u) emitNet(u, sess);
+        } catch (e) {}
         return origFetch.apply(this, arguments);
       };
     }
     var origOpen = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function () {
-      try { if (typeof arguments[1] === "string") emitNet(arguments[1]); } catch (e) {}
+      try { this.__vdlUrl = typeof arguments[1] === "string" ? arguments[1] : ""; this.__vdlHdrs = {}; } catch (e) {}
       return origOpen.apply(this, arguments);
+    };
+    var origSetHdr = XMLHttpRequest.prototype.setRequestHeader;
+    XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
+      try { if (this.__vdlHdrs && k) this.__vdlHdrs[String(k).toLowerCase()] = String(v); } catch (e) {}
+      return origSetHdr.apply(this, arguments);
+    };
+    var origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function () {
+      try {
+        if (this.__vdlUrl) {
+          var sess = "";
+          for (var k in this.__vdlHdrs) if (/playback[-_]?session/i.test(k)) { sess = this.__vdlHdrs[k]; break; }
+          emitNet(this.__vdlUrl, sess);
+        }
+      } catch (e) {}
+      return origSend.apply(this, arguments);
     };
     console.info("[VDL-NET] stream-url capture active (main-hook.js)");
   }
