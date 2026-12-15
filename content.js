@@ -376,6 +376,7 @@
   function readYtPlayerResponse() {
     let scripts;
     try { scripts = document.querySelectorAll("script"); } catch (e) { return null; }
+    let first = null;
     for (const s of scripts) {
       const t = s.textContent || "";
       const idx = t.indexOf("ytInitialPlayerResponse");
@@ -386,9 +387,13 @@
       if (start === -1) continue;
       const end = matchBrace(t, start);
       if (end === -1) continue;
-      try { return JSON.parse(t.slice(start, end + 1)); } catch (e) {}
+      try {
+        const v = JSON.parse(t.slice(start, end + 1));
+        if (v && v.videoDetails) return v;
+        if (!first && v) first = v;
+      } catch (e) {}
     }
-    return null;
+    return first;
   }
 
   function findPlayerScriptSrc() {
@@ -442,6 +447,7 @@
 
   function refreshYtMeta() {
     if (!isYouTubeWatchPage()) return;
+    diag("refresh-yt-meta", { loaded: ytMeta.loaded });
     const videoKey = currentYtVideoKey();
     if (ytSigState.key !== videoKey) ytSigState = { key: videoKey, pending: false, lastTry: 0, done: false };
     if (!ytMeta.loaded) {
@@ -464,11 +470,14 @@
     if (Date.now() - ytSigState.lastTry < 15000) return;
     try {
       const resp = readYtPlayerResponse();
-      const sd = (resp && resp.streamingData) || {};
+      diag("refresh-yt-meta", { resp: !!resp });
+      if (!resp) return;
+      const sd = (resp.streamingData) || {};
       let fmt = null;
       for (const arr of [sd.formats || [], sd.adaptiveFormats || []]) {
         fmt = arr.find((x) => x.itag === 18 && x.signatureCipher) || (fmt || arr.find((x) => x.signatureCipher));
       }
+      diag("refresh-yt-meta", { fmt: !!(fmt && fmt.signatureCipher) });
       if (!fmt || !fmt.signatureCipher) return;
       ytSigState.pending = true;
       ytSigState.lastTry = Date.now();
