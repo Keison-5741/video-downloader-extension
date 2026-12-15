@@ -414,3 +414,55 @@ Reload 外掛 → F5 → 播 10–30 秒 → VID/AUD 卡應直接出現（diag `
 - **init segment 為什麼不在緩衝裡**（document_start hook 應該捕到第一顆 init append）→ 看 `mse-forensics` 的 head/ftyp/moov。
 - **單檔 mux**：若 init 真缺 → 從 seed URL fetch init（range 0-128KB，parse ftyp+moov）補進 mux；codec 匹配靠 mime hint＋visionos formats 對照。
 - VID＋AUD 兩卡＝兩檔（DASH 本質）；單檔要嘛 mux 成功、嘛 future HLS。
+
+---
+
+## 第三輪半之三（2026-12-15）：diag #4 → `ms=aub` 萬有引力（v1.1.5）
+
+### 好消息：visionos 實機打通
+
+- AUD 卡 `yt-stream-fetched {bytes:12072337, via:"sw"}` — **完整檔、不用先播**、進度條正常。
+- 12,072,337 B＝itag 251（opus ~11.4min）**完整音軌**，不是碎片。
+
+### Bug #1：VID 卡蒸發（本轮主菜）
+
+visionos URL 的 query 全帶 **`ms=aub,rdu`**（音訊、影片、全部格式都嘛）：
+
+```js
+const isAudio = /au/.test(ms) && !/vi/.test(ms) && itag !== "18";
+//              "aub,rdu" 含 "au" → TRUE → 全部標 AUD
+```
+
+後果鏈：
+1. harvest 加 VID 卡（137）→ **標成 AUD** → 卡 A（id hash 用 mime=video/mp4）
+2. 再加 AUD 卡（251）→ 也是 AUD → `pruneYtStreams(keepTag="AUD")` → **卡 A 被剪掉**
+3. `pushSeed(vids[1..2], "VID")` → `items.find(tag==="VID")` 找不到 → 種子全丟
+4. items = **[AUD(251), blob]** — 與 diag 100% 吻合；使用者按唯一的卡 → 12MB 音訊＝「只有下載一點點」
+
+舊 `/au/` 启发式只吃過 player-issued URL（itag 18 有 `itag !== "18"` 護衛擋著），visionos 是第一次大量餵進「每條 URL 都 ms=aub」的世界 → 第一次踩爆。
+
+### Bug #2：16MB diag
+
+`bg-download-ok` 記 `redactUrlText(msg.url)` — 该函式只遮 query 值，**data: URL 沒有 query** → 整條 base64（12MB→16M chars）進 ring＋匯出檔。Discord 收到的文件又被截到 5KB。
+
+### Bug #3：附檔名誤標
+
+- `ext = tag==="AUD" ? "m4a"` 硬編碼 → webm/opus 存成 .m4a
+- data URL mime 硬編碼 `data:video/` → 音訊標 video/mp4
+- video/webm（248/399）→ kind mp4 → .mp4 誤標（潛在）
+
+### v1.1.5 變更
+
+1. **T1 mime-first tag**：`?mime=` 優先（visionos URL 都有），無 mime 才退 ms/mm 启发式；itag 18 恆 VID；AUD kind 依 mime 分 webm/ogg。
+2. **T3** 卡物件存 `mime`；data URL mime 改用 `item.mime`（fallback ext 對映）。
+3. **T4** `redactUrlText`：data: → `data:<mime>;base64,…(N chars)`。
+4. **T5** harvest 直接傳 `mimeType`（不靠 query 解析）。
+5. **T6** `yt-stream-capture` diag 加 `mime/kind/ext`。
+6. 離線重跑模擬：137→**VID/mp4**、251-drc→**AUD/webm**、248→VID/webm、399→VID/mp4 ✓。
+7. manifest 1.1.5。
+
+### 待解（v1.1.6 候選）
+
+- **mux init segment**：本輪全走串流下載、沒觸發 MSE → `mse-forensics` 還沒拿到資料。
+- **單檔**：VID+AUD 兩卡兩檔（DASH 本質）→ mux 或 future。
+- `sess:"N"` 未解（不阻塞了 — visionos URL 免 session）。

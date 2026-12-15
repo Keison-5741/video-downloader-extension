@@ -599,11 +599,11 @@
       if (card && card.pool && card.pool.indexOf(f.url) === -1) card.pool.push(f.url);
     };
     if (vids.length) {
-      addYtStreamUrl(vids[0].url, { meta: { itag: String(vids[0].itag || ""), hasSig: true } });
+      addYtStreamUrl(vids[0].url, { meta: { itag: String(vids[0].itag || ""), mime: vids[0].mimeType || "", hasSig: true } });
       vids.slice(1, 3).forEach((f) => pushSeed(f, "VID"));
     }
     if (auds.length) {
-      addYtStreamUrl(auds[0].url, { meta: { itag: String(auds[0].itag || ""), hasSig: true } });
+      addYtStreamUrl(auds[0].url, { meta: { itag: String(auds[0].itag || ""), mime: auds[0].mimeType || "", hasSig: true } });
       auds.slice(1, 3).forEach((f) => pushSeed(f, "AUD"));
     }
     return plain.length;
@@ -812,12 +812,17 @@
       ytStreamSeen.delete(oldest);
     }
 
+    // Tag priority: the ?mime= query param first (visionos/innertube urls
+    // carry it), then the ms/mm heuristics for player-issued urls. Every
+    // visionos url has ms=aub,rdu — the old /au/ test matched VIDEO formats
+    // too, so both cards got tagged AUD and the audio card pruned the video
+    // card (diag #4: the VID card vanished from items entirely). itag 18 is
+    // muxed video.
     let kind = "mp4", tag = "STREAM", label = "Stream";
-    const isAudio = /au/.test(ms) && !/vi/.test(ms) && itag !== "18";
-    const isVideo = /vi/.test(ms) || (mm && mm.indexOf("video") !== -1) || itag === "18" || /video/.test(mime);
-    if (isAudio) { tag = "AUD"; label = "Audio"; kind = "ogg"; }
-    else if (isVideo) { tag = "VID"; label = "Video"; }
-    if (!isAudio && mm.indexOf("webm") !== -1) kind = "webm";
+    const isVideo = /^video\//.test(mime) || itag === "18" || (!mime && (/vi/.test(ms) || (mm && mm.indexOf("video") !== -1)));
+    const isAudio = !isVideo && (/^audio\//.test(mime) || (!mime && /au/.test(ms) && !/vi/.test(ms)));
+    if (isAudio) { tag = "AUD"; label = "Audio"; kind = /webm|ogg|opus/i.test(mime) ? "webm" : "ogg"; }
+    else if (isVideo) { tag = "VID"; label = "Video"; kind = /webm/i.test(mime) || mm.indexOf("webm") !== -1 ? "webm" : "mp4"; }
 
     // Signed URLs rotate every few seconds; key the item on itag (+ mime
     // family) so a refreshed signature updates the existing card instead
@@ -828,7 +833,7 @@
     const qs = fullUrl.slice(fullUrl.indexOf("?") + 1);
     const pv = (k2) => { const m2 = qs.match(new RegExp("[?&]" + k2 + "=([^&]*)")); return m2 ? m2[1].slice(0, 90) : ""; };
     diag("yt-stream-capture", {
-      url: redactUrl(fullUrl), itag, tag, hasSig,
+      url: redactUrl(fullUrl), itag, tag, hasSig, mime: mime.slice(0, 24), kind, ext,
       session: (meta.session || ytLastSession) ? "Y" : "N",
       expire: pv("expire"), sq: pv("sq"), range: pv("range"),
       pot: pv("pot") ? "Y" : "", otf: pv("otf") ? "Y" : "", gir: pv("gir") ? "Y" : "",
@@ -846,12 +851,13 @@
       if (existing.pool.indexOf(fullUrl) === -1) existing.pool.push(fullUrl);
       existing.tag = tag; existing.label = label; existing.kind = kind; existing.ext = ext;
       existing.itag = itag;
+      existing.mime = mime;
       existing.title = title; existing.duration = ytMeta.duration || existing.duration;
       if (opts.solved) existing.sigSolved = true;
     } else {
       items.unshift({
         id, url: fullUrl, pool: [fullUrl], yt: true, ytStream: true, sigSolved: !!opts.solved,
-        tag, label, kind, ext, itag, session: meta.session || ytLastSession,
+        tag, label, kind, ext, itag, mime, session: meta.session || ytLastSession,
         title, duration: ytMeta.duration || 0, thumb: captureYtThumb(),
         source: "youtube", quality: "auto", format: null, added: Date.now()
       });
@@ -1970,7 +1976,9 @@
         let bin = "";
         const CH = 8192;
         for (let i = 0; i < b.length; i += CH) bin += String.fromCharCode.apply(null, b.subarray(i, i + CH));
-        const dataUrl = "data:video/" + (ext === "ogg" ? "ogg" : ext === "m4a" ? "mp4" : "mp4") + ";base64," + btoa(bin);
+        const dMime = /^(video|audio)\/[a-z0-9.+-]+/i.test(item.mime || "") ? item.mime.split(";")[0].trim()
+          : ext === "webm" ? "video/webm" : ext === "m4a" ? "audio/mp4" : "video/mp4";
+        const dataUrl = "data:" + dMime + ";base64," + btoa(bin);
         const rr = await sendBg({
           type: "vdl:download-url",
           url: dataUrl,

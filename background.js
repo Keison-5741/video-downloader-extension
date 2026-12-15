@@ -111,7 +111,15 @@ async function diagAdd(line) {
   chrome.storage.local.set({ [DIAG_KEY]: arr });
 }
 function redactUrlText(u) {
-  return String(u || "").replace(/([?&][^=&\s]+)=[^&\s]*/g, "$1=…");
+  const s = String(u || "");
+  // data: URLs have no query to redact — the whole base64 payload would go
+  // into the diag ring (diag #4: a 12 MB audio download made a 16 MB log).
+  if (s.indexOf("data:") === 0) {
+    const semi = s.indexOf(";");
+    const mime = semi > -1 ? s.slice(5, semi) : "?";
+    return "data:" + mime + ";base64,…(" + s.length + " chars)";
+  }
+  return s.replace(/([?&][^=&\s]+)=[^&\s]*/g, "$1=…");
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
