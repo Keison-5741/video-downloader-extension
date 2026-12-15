@@ -381,3 +381,36 @@ GET watch 頁（收 cookies）→ visitorData（452 字元）→ POST visionos i
 ### 實機測試
 
 Reload 外掛 → F5 → 播 10–30 秒 → VID/AUD 卡應直接出現（diag `yt-visionos`: play OK, urlN 28）→ 按 Download → 看 `yt-stream-fetched` 的 via＋bytes。VID＋AUD 仍是兩檔（DASH 本質）；合一靠 mux 或未來 HLS 單流。
+
+---
+
+## 第三輪半之二（2026-12-15）：diag #3 → visionos 被 itag-18 截胡（v1.1.4）
+
+### diag #3（13:29，13 條）
+
+- `yt-player-response via:window urlN:1` — 這輪 window response 帶了 **1 條 URL：itag 18**（WEB 發行、`gir:Y`、`clen:18393740`、sparams 含 xpc/pcm2/spc/vprv）。
+- `yt-plain-urls {src:"page", n:1, itags:"18"}` → harvest **early return + done=true** → **visionos 分支沒執行到**（v1.1.3 把 harvest 放在 visionos 前面）。
+- 那條 itag-18 是 **player session-bound URL** → 三策略全 **403** → fallback MSE（6.07s、2.2MB、71 appends）。
+- `mse-mux-null {why:"kind", kinds:"/"}` — 兩個 buffer 的 trackKind 都回 null，且 **沒有 `mse-track-kind` diag** → 死在 `!moov` 第一道關 → **緩衝裡沒有 init segment**（hook 是 document_start 應該捕到 — 待 forensics 確認）。
+- 只有一筆 bg-download-changed（id 1324）— 第二筆应该在 export 之後。
+
+### HLS manifest 查驗（Node curl）
+
+- 229/233/234 的 manifest 都是 **media playlist（非 master）**：229=video（avc1）、233/234=audio（`goi/133` 引用 init itag）— **無 EXT-X-MEDIA、非 muxed**。
+- → HLS 也是兩軌；單檔只能靠 mux。
+
+### v1.1.4 變更
+
+1. **C17 visionos-first**：trySolveSignatureCipher 順序改為 visionos POST → page harvest → cipher solver。window response 帶 player-issued URL（會 403 的那類）不再截胡。
+2. **C18 self-heal**：`yt-stream-failed-fallback` 時重置 `ytSigState.done=false`＋`ytVisState.lastTry=0` → 下一輪自動重發 visionos 拿新 URL。
+3. **H2/H3 hook mime＋forensics**：entryFor 記錄 `SourceBuffer.mimeType`；mse-get 回傳 `mimes`＋每 buffer 的 `{mime, chunks, total, head(16B hex), ftyp, moov}`（掃前 1MB）。
+4. **C13 `mse-forensics` diag**：init 到底在不在緩衝裡，下一輪直接看。
+5. **C14/C15 kind hints**：downloadMse 用 mime 對齊 tracks/hints；muxIntoSingle 收 kindHints（trackKind null 時用 mime 判）；fallback 命名 `_video.mp4`/`_audio.mp4`。
+6. **C16 trackKind no-moov diag**：`{moov:false, moof:?, bytes:?}`。
+7. manifest 1.1.4。
+
+### 待解（v1.1.5 候選）
+
+- **init segment 為什麼不在緩衝裡**（document_start hook 應該捕到第一顆 init append）→ 看 `mse-forensics` 的 head/ftyp/moov。
+- **單檔 mux**：若 init 真缺 → 從 seed URL fetch init（range 0-128KB，parse ftyp+moov）補進 mux；codec 匹配靠 mime hint＋visionos formats 對照。
+- VID＋AUD 兩卡＝兩檔（DASH 本質）；單檔要嘛 mux 成功、嘛 future HLS。

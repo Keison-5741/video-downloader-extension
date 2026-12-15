@@ -13,7 +13,8 @@
 
     function entryFor(sb) {
       var e = store.map.get(sb);
-      if (!e) { e = { chunks: [], total: 0, seen: new Map(), dup: 0 }; store.map.set(sb, e); store.order.push(sb); }
+      if (!e) { e = { chunks: [], total: 0, seen: new Map(), dup: 0, mime: "" }; store.map.set(sb, e); store.order.push(sb); }
+      if (!e.mime) { try { e.mime = (sb && sb.mimeType) || ""; } catch (_) {} }
       return e;
     }
     function bytesFrom(buf) {
@@ -79,7 +80,7 @@
       if (!d) return;
       if (d.type === "vdl:mse-ping") { try { window.postMessage({ type: "vdl:mse-ping-back" }, "*"); } catch (_) {} return; }
       if (d.type !== "vdl:mse-get") return;
-      var out = [], transfer = [], totalBytes = 0, totalDup = 0;
+      var out = [], transfer = [], totalBytes = 0, totalDup = 0, mimes = [], forensics = [];
       try {
         store.order.forEach(function (sb) {
           var en = store.map.get(sb);
@@ -89,11 +90,23 @@
             var merged = new Uint8Array(en.total); var o = 0;
             for (var i = 0; i < en.chunks.length; i++) { merged.set(en.chunks[i], o); o += en.chunks[i].length; }
             out.push(merged.buffer); transfer.push(merged.buffer);
+            mimes.push(en.mime || "");
+            // forensic head: does the buffer actually start with an init
+            // segment (ftyp…moov), or only moof/mdat fragments?
+            var head = [];
+            for (var q = 0; q < Math.min(16, merged.length); q++) head.push((merged[q] < 16 ? "0" : "") + merged[q].toString(16));
+            var hasFtyp = false, hasMoov = false;
+            var lim = Math.min(merged.length, 1 << 20);
+            for (var w = 0; w + 8 <= lim; w++) {
+              if (!hasFtyp && merged[w + 4] === 102 && merged[w + 5] === 116 && merged[w + 6] === 121 && merged[w + 7] === 112) hasFtyp = true;
+              if (merged[w + 4] === 109 && merged[w + 5] === 111 && merged[w + 6] === 111 && merged[w + 7] === 118) { hasMoov = true; break; }
+            }
+            forensics.push({ mime: en.mime || "", chunks: en.chunks.length, total: en.total, head: head.join(" "), ftyp: hasFtyp, moov: hasMoov });
           }
         });
       } catch (e) {}
       var stats = { hooked: true, buffers: store.order.length, totalBytes: totalBytes, appends: appends, capped: capped, dup: totalDup };
-      try { window.postMessage({ type: "vdl:mse-data", id: d.id, buffers: out, stats: stats }, "*", transfer); }
+      try { window.postMessage({ type: "vdl:mse-data", id: d.id, buffers: out, mimes: mimes, forensics: forensics, stats: stats }, "*", transfer); }
       catch (e) {}
     });
   }

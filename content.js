@@ -661,11 +661,10 @@
   }
 
   async function trySolveSignatureCipher(resp) {
-    const list = resp ? [resp] : collectYtPlayerResponses();
-    for (const v of list) {
-      if (harvestYtPlainUrls(v, "page")) { ytSigState.done = true; return; }
-    }
-    // URL-stripped watch response (urlN=0): ask innertube as VISIONOS.
+    // VISIONOS FIRST: the window response may carry only a player-issued url
+    // (diag #3: itag 18, WEB-bound -> 403 on replay), while visionos issues
+    // the full ladder with freely replayable urls. Page harvest is the
+    // fallback when visionos is unavailable (e.g. made-for-kids videos).
     const vid = currentYtVideoKey();
     if (vid && !ytVisState.pending && (ytVisState.key !== vid || Date.now() - ytVisState.lastTry >= 15000)) {
       ytVisState.key = vid;
@@ -688,6 +687,10 @@
         return;
       }
       ytVisState.lastTry = 0; // allow a retry on a later cycle
+    }
+    const list = resp ? [resp] : collectYtPlayerResponses();
+    for (const v of list) {
+      if (harvestYtPlainUrls(v, "page")) { ytSigState.done = true; return; }
     }
     let fmt = null;
     for (const v of list) { fmt = findCipherFormat(v); if (fmt) break; }
@@ -1464,10 +1467,10 @@
     return new Promise((resolve) => {
       const id = "vdl" + Math.random().toString(36).slice(2);
       let done = false;
-      const timer = setTimeout(() => finish({ buffers: [], stats: null }), timeout || 2500);
+      const timer = setTimeout(() => finish({ buffers: [], mimes: [], forensics: [], stats: null }), timeout || 2500);
       function handler(ev) {
         if (ev.data && ev.data.type === "vdl:mse-data" && ev.data.id === id) {
-          finish({ buffers: ev.data.buffers || [], stats: ev.data.stats || null });
+          finish({ buffers: ev.data.buffers || [], mimes: ev.data.mimes || [], forensics: ev.data.forensics || [], stats: ev.data.stats || null });
         }
       }
       function finish(res) {
@@ -1484,7 +1487,7 @@
       try {
         window.postMessage({ type: "vdl:mse-get", id }, "*");
       } catch (e) {
-        finish({ buffers: [], stats: null });
+        finish({ buffers: [], mimes: [], forensics: [], stats: null });
       }
     });
   }
@@ -1500,6 +1503,10 @@
       } catch (e) {}
     }
     diag("mse-collect-done", { bufferedEnd: res && res.stats ? res.stats.bufferedEnd : null, totalBytes: res && res.stats ? res.stats.totalBytes : null });
+    const f = (res && res.forensics) || [];
+    if (f.length) {
+      diag("mse-forensics", { f: f.map((x) => [x.mime || "?", x.chunks, x.total, x.ftyp ? "ftyp" : "-", x.moov ? "moov" : "-", String(x.head || "").slice(0, 32)].join("|")).join(" ;; ") });
+    }
     return res;
   }
 
@@ -1518,7 +1525,11 @@
   }
   function trackKind(bytes) {
     const moov = findBox(bytes, "moov");
-    if (!moov) return null;
+    if (!moov) {
+      const moof0 = findBox(bytes, "moof");
+      diag("mse-track-kind", { moov: false, moof: !!moof0, bytes: bytes.length });
+      return null;
+    }
     const moof = findBox(bytes, "moof");
     // Heuristic: look for the track codecs in the first moov box.
     let foundVideo = false, foundAudio = false;
@@ -1531,7 +1542,7 @@
     if (foundAudio && !foundVideo) return "audio";
     return null;
   }
-  function muxIntoSingle(tracksBytes, signal) {
+  function muxIntoSingle(tracksBytes, signal, kindHints) {
     // Best-effort ISO-BMFF mux of two fragmented tracks (video+audio).
     // Keeps: ftyp from the first track, then interleave by moof order is
     // complex; instead concatenate ftyp(major) + moov(video) + moov(audio)
@@ -1544,7 +1555,14 @@
     // both traks (cloned from each source moov) and both moof/mdat runs
     // appended in order. Most players accept this.
     throwIfAborted(signal);
-    const kinds = tracksBytes.map((b) => trackKind(b));
+    const kinds = tracksBytes.map((b, i) => {
+      let k = null;
+      try { k = trackKind(b); } catch (e) {}
+      if (!k && kindHints && kindHints[i]) {
+        k = /audio/i.test(kindHints[i]) ? "audio" : /video/i.test(kindHints[i]) ? "video" : null;
+      }
+      return k;
+    });
     const vIdx = kinds.indexOf("video");
     const aIdx = kinds.indexOf("audio");
     if (vIdx === -1 || aIdx === -1) { diag("mse-mux-null", { why: "kind", kinds: kinds.join("/") }); return null; }
@@ -1629,7 +1647,10 @@
       stats = res && res.stats ? res.stats : null;
     }
     const buffers = res && res.buffers ? res.buffers : [];
-    const tracks = buffers.filter((b) => b && b.byteLength > 0);
+    const mimes = (res && res.mimes) || [];
+    const tracks = [];
+    const hints = [];
+    buffers.forEach((b, i) => { if (b && b.byteLength > 0) { tracks.push(b); hints.push(mimes[i] || ""); } });
     if (!tracks.length) {
       const msg = stats
         ? "MSE 未抓到：hooked=" + stats.hooked + " buffers=" + stats.buffers + " bytes=" + stats.totalBytes + " appends=" + stats.appends + "（目前僅輸出已緩衝內容；完整檔需使用 VID/AUD 直連卡或先自然緩衝）"
@@ -1642,7 +1663,7 @@
     // Try to mux video+audio into a single file; fall back to separate tracks.
     let muxed = null;
     if (tracks.length === 2) {
-      try { muxed = muxIntoSingle(tracks, signal); } catch (e) { diag("mse-mux-failed", { error: e.message }); muxed = null; }
+      try { muxed = muxIntoSingle(tracks, signal, hints); } catch (e) { diag("mse-mux-failed", { error: e.message }); muxed = null; }
     }
     if (muxed) {
       saveBlob(muxed.blob, base + ".mp4");
@@ -1655,6 +1676,7 @@
         if (tracks.length > 1) {
           let k2 = "";
           try { k2 = trackKind(ab); } catch (e) {}
+          if (!k2) { const hh = hints[i] || ""; k2 = /audio/i.test(hh) ? "audio" : /video/i.test(hh) ? "video" : ""; }
           suffix = "_" + (k2 === "video" ? "video" : k2 === "audio" ? "audio" : String(i + 1));
         }
         saveBlob(blob, base + suffix + ".mp4");
@@ -1967,6 +1989,10 @@
         const blobItem = items.find((i) => i.kind === "blob");
         if (blobItem) {
           diag("yt-stream-failed-fallback", { error: e.message, blob: true });
+          // self-heal: un-done the harvest so the next cycle retries
+          // VISIONOS with fresh urls (the failed seeds may be stale/bound).
+          ytSigState.done = false;
+          ytVisState.lastTry = 0;
           return downloadMse(blobItem, ac.signal, (pct, pos) => {
             setProgress(item, pct, "下載中 " + pct + "%（收集 MSE " + Math.round(pos || 0) + "s）");
           });
