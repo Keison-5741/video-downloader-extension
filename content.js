@@ -665,6 +665,8 @@
   }
 
   async function trySolveSignatureCipher(resp) {
+    diag("yt-solve", { vid: currentYtVideoKey() || "(none)", resp: !!(resp && resp.videoDetails),
+      fmtN: resp && resp.streamingData ? ((resp.streamingData.formats || []).length + (resp.streamingData.adaptiveFormats || []).length) : 0 });
     // VISIONOS FIRST: the window response may carry only a player-issued url
     // (diag #3: itag 18, WEB-bound -> 403 on replay), while visionos issues
     // the full ladder with freely replayable urls. Page harvest is the
@@ -1480,7 +1482,13 @@
       const timer = setTimeout(() => finish({ buffers: [], mimes: [], forensics: [], stats: null }), timeout || 2500);
       function handler(ev) {
         if (ev.data && ev.data.type === "vdl:mse-data" && ev.data.id === id) {
-          finish({ buffers: ev.data.buffers || [], mimes: ev.data.mimes || [], forensics: ev.data.forensics || [], stats: ev.data.stats || null });
+          // main-hook posts merged.buffer (raw ArrayBuffer, transferred).
+          // Every consumer downstream (trackKind/findBox/mux/Blob naming)
+          // indexes bytes — wrap at the boundary or all of them see
+          // undefined. diag #6: four identical {moov:false,brands:""} lines
+          // because trackKind never saw a single byte.
+          const bufs = (ev.data.buffers || []).map((b) => (b instanceof Uint8Array ? b : new Uint8Array(b)));
+          finish({ buffers: bufs, mimes: ev.data.mimes || [], forensics: ev.data.forensics || [], stats: ev.data.stats || null });
         }
       }
       function finish(res) {

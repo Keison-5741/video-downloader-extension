@@ -519,3 +519,41 @@ ffmpeg 實測模板（probe251.webm → probe251.mp4）：
 - **stsd sample entry fourcc＝`opus`**（75B，含 dOps 子箱）
 - 需做：EBML cluster  walked → SimpleBlock → Opus packets＋timestamps → stts/stsz/stco；trak 組裝；video 軌 moov/fragments 沿用现有 muxIntoSingle 骨幹。
 - 前置：下輪 diag 確認 buffer 0/1 誰影誰音（`mse-track-kind {container:"webm", kind:…}`）。
+
+---
+
+## 第三輪半之五（2026-12-15）：diag #6 → ArrayBuffer type bug（v1.1.7）
+
+### diag #6（14:15、12 條、v1.1.6 已載入）
+
+`mse-track-kind` 四連 **`{moov:false, moof:false, brands:""}`** — brands 欄位是 v1.1.6 新加的（證已載入），但：
+
+- buffer 0 頭部 `1a 45 df a3`＝EBML，**EBML 分支沒觸發**（沒有 `container:"webm"` diag）
+- buffer 1 頭部 ftyp-dash，**ftypBrands 回 ""**
+- chain-walker 連迴圈都沒進
+
+### 根因：main-hook.js:92 送裸 ArrayBuffer
+
+```js
+out.push(merged.buffer); transfer.push(merged.buffer);
+```
+
+content 端 `requestMse` handler 原樣收進 `ev.data.buffers` → **trackKind/findBox/ftypBrands/mux 收到的全是 ArrayBuffer**：`bytes[0]`＝undefined、`bytes.length`＝undefined → 所有比較 false → 四次 diag 一模一樣。**trackKind 從第三輪開始從來沒見過位元組 — 五輪 mux-null 全是同一個 type bug**（moov/break 是第二層；forensics 在 main-world 端讀的是真 Uint8Array 所以看得到）。
+
+離線重現：裸 AB → `{moov:false,moof:false,brands:""}` ×2（＝diag #6 位元組級吻合）；wrap 後 → `{container:"webm",kind:"audio"}`＋moov✓→video。
+
+### v1.1.7 變更
+
+1. **T1** `requestMse` handler：`buffers.map(b => b instanceof Uint8Array ? b : new Uint8Array(b))` — 收信邊界 wrap（view 不拷貝）。下游 trackKind/findBox/mux/Blob 命名全部復活。
+2. **T2** `yt-solve` entry diag：vid/resp/fmtN — items=[blob] 之謎下輪揭曉。refreshYtMeta 每 4s poll → 第一次就 solve（746），所以 13:42/14:15 的 ring 零 yt-* ＝ ring 被 reset 過，不是 solve 沒跑。
+
+### 下輪（diag #7）預期
+
+- `mse-track-kind {container:"webm", kind:"audio"/"video"}` ← 誰影誰音
+- `mse-track-kind {moof:…, video:…, audio:…, brands:"iso6 avc1 mp41"}` ← MP4 軌 codec
+- `yt-solve {vid, resp:true, fmtN:47}`＋`yt-harvest {src:"visionos", vidItag, audItag}` ← 卡建沒建
+- mux：kinds 判出 → vMoov✓ → aMoov（WebM 軌）null → `why:"moov"` → fallback `_video.mp4`＋`_audio.webm`（副檔名終於對）
+
+### v1.1.8 路線：opus EBML→MP4 remux（單檔）
+
+ffmpeg 模板已驗證（probe251）：dOps 19B `00 00 00 13 64 4f 70 73|00 02 01 38 00 00 bb 80 00 00 00 00 00 00`（ch=2/preskip=312/sr=48000 BE/gain=0/mapping=0）、stsd entry fourcc=`opus`（75B）。要做：EBML cluster walk → SimpleBlock → Opus packets＋timestamps → 組 audio trak（tkhd/mdhd/minf/stbl:stsd/stts/stsz/stco）→ 掛進 video moov → mdat。constant 960 samples/packet（opus 20ms@48k）起步。
