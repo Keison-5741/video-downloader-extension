@@ -334,3 +334,50 @@ Reload 外掛 → 播 10–30 秒 → 按 VID 卡 Download → 匯出 diag。檢
 - `yt-stream-probe-failed` 的 `body=`（403 拒絕原因）與 `sess:Y/N`
 - `yt-stream-fetched` 的 `via`（哪條策略打通）
 - `yt-plain-urls`（live response 有沒有自帶 URL）
+
+---
+
+## 第三點五輪（2026-12-15）：diag #2 → visionos 突破（v1.1.3）
+
+### diag #2（12:47，僅 18 條）
+
+- v1.1.2 有載入（錯誤字串帶 `session:N`），但 **`sess:"N"`** — hook 沒捕到 `X-Playback-Session-Id`：player 的 videoplayback 請求沒帶它（或走 hook 看不到的路徑）。
+- 兩族 seed 死法不同：`sn-t0a7lnee`×2 → SW **TypeError**（網路層）＋ page/query Failed to fetch；`sn-q5q5uf-un5l`×1 → 三策略乾淨 **HTTP 403**。
+- 403 **body 是空的**（errorBody 沒內容）→ 下一輪靠別線索。
+- 截圖兩檔：`_1.mp4` 1.6MB ＋ `_2.mp4` 715KB ≈ 2.3MB ＝ MSE 總 bytes。
+
+### Code 考古
+
+- **兩檔之謎**：`downloadMse` — `tracks.length===2` → `muxIntoSingle()` → **靜默回 null**（diag 無 `mse-mux-failed`）→ else 分支逐軌存 `_1/_2`。null 路徑：trackKind 認不出／**找不到 moov**（hook 在播放後才安裝 → 緩衝只有 moof/mdat、沒有 init segment 的 moov）／找不到 trak。
+- **diag ring** 在 background storage.local（跨 reload 持久）→ 18 條＝按過 reset；capture 條目在 reset 前。
+
+### yt-dlp verbose → **visionos client**
+
+- `Downloading visionos player API JSON`：無 JS runtime → `_DEFAULT_JSLESS_CLIENTS = ('visionos',)`。
+- `_base.py` 配方：clientName `VISIONOS`／clientVersion `1.02`／client_name `101`／deviceModel `RealityDevice17,1`／**無 GVS_PO_TOKEN_POLICY**／`REQUIRE_JS_PLAYER: False`。
+- `generate_api_headers`：`X-YouTube-Client-Name/Version` ＋ `X-Goog-Visitor-Id` ＋ Origin ＋ client UA。
+
+### Node 重現（innertube-visionos2.mjs）
+
+GET watch 頁（收 cookies）→ visitorData（452 字元）→ POST visionos innertube：
+
+- **play: OK｜fmtN=28｜urlN=28｜cipherN=0**（137…399 完整 DASH 梯＋`hlsManifestUrl`）
+- **REPLAY as-is+Range → 206** `bytes 0-1023/33292101` `ct=video/mp4` magic `ftyp dash`
+- **REPLAY bare（零自訂標頭）→ 206** ← 無 session 繫結、無 PO token、無 Referer
+- host `rr2---sn-q5q5uf-un5l` — **與 Keison diag 403 seed 同族**：同一台主機，差別只在發行上下文（player session vs innertube visionos）。
+- HLS manifest（15 條）非 muxed（各為單品質串流）→ 單檔仍走 mux。
+
+### v1.1.3 變更
+
+1. main-hook relay ＋ `visitorData`（ytcfg VISITOR_DATA）。
+2. `fetchYtVisionosResponse()` — content script 同源 POST innertube（VISIONOS context、credentials include、X-YouTube-Client-Name/Version/Visitor-Id）。
+3. `trySolveSignatureCipher` 新順序：page plain-url harvest → **visionos POST**（15s 節流；失敗 15s 重試）→ cipher solver。
+4. `harvestYtPlainUrls()` — best video＋best audio 各一卡（pruneYtStreams 同 tag 會刪舊卡），runner-up 各 2 條進 pool 當种子。
+5. `manifest.googlevideo.com` 守衛（ytPlainUrlFormats ＋ addYtStreamUrl）。
+6. muxIntoSingle 三個 null 路徑加 diag `mse-mux-null`（why: kind/moov/trak）。
+7. fallback 命名 `_video.mp4`／`_audio.mp4`（取代 `_1/_2`）。
+8. `ytMeta.hls` 存 hlsManifestUrl（未來單檔用）。
+
+### 實機測試
+
+Reload 外掛 → F5 → 播 10–30 秒 → VID/AUD 卡應直接出現（diag `yt-visionos`: play OK, urlN 28）→ 按 Download → 看 `yt-stream-fetched` 的 via＋bytes。VID＋AUD 仍是兩檔（DASH 本質）；合一靠 mux 或未來 HLS 單流。

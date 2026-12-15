@@ -228,6 +228,7 @@
           var ctx = cfg.get("INNERTUBE_CONTEXT");
           if (ctx) out.context = ctx;
           out.clientVersion = cfg.get("INNERTUBE_CLIENT_VERSION") || null;
+          out.visitorData = cfg.get("VISITOR_DATA") || null;
         }
       } catch (_) {}
       try { window.postMessage(out, "*"); }

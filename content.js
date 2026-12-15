@@ -335,6 +335,7 @@
   let ytEnvCache = { key: "", env: null, pending: null, pendingKey: "" };
   let ytRespCache = { key: "", resp: null };
   let ytLastSession = ""; // X-Playback-Session-Id seen on captured player requests
+  let ytVisState = { key: "", pending: false, lastTry: 0 }; // VISIONOS innertube retry gate
 
   // Drop any old ytStream items when the watch video changes (SPA nav) or
   // when a same-type stream supersedes them: YouTube rotates signed URLs
@@ -579,19 +580,114 @@
     // those directly instead of waiting for net captures.
     const sd = (resp && resp.streamingData) || {};
     return (sd.formats || []).concat(sd.adaptiveFormats || [])
-      .filter((x) => x.url && String(x.url).indexOf("googlevideo") !== -1);
+      .filter((x) => x.url && String(x.url).indexOf("googlevideo") !== -1
+        && String(x.url).indexOf("manifest.googlevideo.com") === -1);
+  }
+
+  // One card per tag survives pruning, so harvest picks the best video and
+  // the best audio; runner-ups join the matching card's pool as replay seeds.
+  function harvestYtPlainUrls(resp, src) {
+    const plain = ytPlainUrlFormats(resp);
+    if (!plain.length) return 0;
+    diag("yt-plain-urls", { src, n: plain.length, itags: plain.slice(0, 12).map((x) => x.itag).join(",") });
+    const vids = plain.filter((f) => /^video\//.test(f.mimeType || ""))
+      .sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
+    const auds = plain.filter((f) => /^audio\//.test(f.mimeType || ""))
+      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+    const pushSeed = (f, tag) => {
+      const card = items.find((i) => i.ytStream && i.tag === tag);
+      if (card && card.pool && card.pool.indexOf(f.url) === -1) card.pool.push(f.url);
+    };
+    if (vids.length) {
+      addYtStreamUrl(vids[0].url, { meta: { itag: String(vids[0].itag || ""), hasSig: true } });
+      vids.slice(1, 3).forEach((f) => pushSeed(f, "VID"));
+    }
+    if (auds.length) {
+      addYtStreamUrl(auds[0].url, { meta: { itag: String(auds[0].itag || ""), hasSig: true } });
+      auds.slice(1, 3).forEach((f) => pushSeed(f, "AUD"));
+    }
+    return plain.length;
+  }
+
+  // VISIONOS innertube player request — yt-dlp's JS-less default client.
+  // Verified offline (2026-12): returns the full DASH ladder WITH plain urls,
+  // and those urls replay with ZERO headers (no session binding, no PO
+  // token) — the exact opposite of player-session-issued urls, which 403.
+  async function fetchYtVisionosResponse(videoId, visitorData) {
+    const env = ytEnvCache.env || {};
+    const hl = (env.context && env.context.hl) || document.documentElement.lang || "en";
+    const gl = (env.context && env.context.gl) || "TW";
+    const headers = {
+      "Content-Type": "application/json",
+      "X-YouTube-Client-Name": "101",
+      "X-YouTube-Client-Version": "1.02",
+    };
+    if (visitorData) headers["X-Goog-Visitor-Id"] = visitorData;
+    const client = {
+      clientName: "VISIONOS",
+      clientVersion: "1.02",
+      deviceMake: "Apple",
+      deviceModel: "RealityDevice17,1",
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+      osName: "visionOS",
+      osVersion: "26.5.23O471",
+      hl, gl,
+    };
+    if (visitorData) client.visitorData = visitorData;
+    const t0 = Date.now();
+    const res = await fetch("https://www.youtube.com/youtubei/v1/player?key=***&prettyPrint=false", {
+      method: "POST",
+      headers,
+      credentials: "include",
+      cache: "no-store",
+      body: JSON.stringify({ context: { client, hl, gl }, videoId, contentCheckOk: true, racyCheckOk: true }),
+    });
+    if (!res.ok) throw new Error("visionos HTTP " + res.status);
+    const j = await res.json();
+    const sd = j.streamingData || {};
+    const all = (sd.formats || []).concat(sd.adaptiveFormats || []);
+    const out = {
+      status: res.status,
+      ms: Date.now() - t0,
+      play: (j.playabilityStatus && j.playabilityStatus.status) || "?",
+      reason: (j.playabilityStatus && j.playabilityStatus.reason) || "",
+      fmtN: all.length,
+      urlN: all.filter((x) => x.url).length,
+      hls: sd.hlsManifestUrl || "",
+      resp: j,
+    };
+    diag("yt-visionos", { status: out.status, ms: out.ms, play: out.play, reason: out.reason, fmtN: out.fmtN, urlN: out.urlN, hls: out.hls ? "Y" : "" });
+    return out;
   }
 
   async function trySolveSignatureCipher(resp) {
     const list = resp ? [resp] : collectYtPlayerResponses();
     for (const v of list) {
-      const plain = ytPlainUrlFormats(v);
-      if (plain.length) {
-        diag("yt-plain-urls", { n: plain.length, itags: plain.slice(0, 10).map((x) => x.itag).join(",") });
+      if (harvestYtPlainUrls(v, "page")) { ytSigState.done = true; return; }
+    }
+    // URL-stripped watch response (urlN=0): ask innertube as VISIONOS.
+    const vid = currentYtVideoKey();
+    if (vid && !ytVisState.pending && (ytVisState.key !== vid || Date.now() - ytVisState.lastTry >= 15000)) {
+      ytVisState.key = vid;
+      ytVisState.pending = true;
+      ytVisState.lastTry = Date.now();
+      let r = null;
+      try {
+        const vd = (ytEnvCache.env && ytEnvCache.env.visitorData) || (resp && resp.responseContext && resp.responseContext.visitorData) || "";
+        r = await fetchYtVisionosResponse(vid, vd);
+      } catch (e) {
+        diag("yt-visionos-failed", { error: String(e && e.message || e) });
+      } finally {
+        ytVisState.pending = false;
+      }
+      if (r && r.urlN > 0) {
         ytSigState.done = true;
-        plain.slice(0, 6).forEach((f) => addYtStreamUrl(f.url, { meta: { itag: String(f.itag || ""), hasSig: true } }));
+        if (r.hls) ytMeta.hls = r.hls;
+        harvestYtPlainUrls(r.resp, "visionos");
+        if (open) render();
         return;
       }
+      ytVisState.lastTry = 0; // allow a retry on a later cycle
     }
     let fmt = null;
     for (const v of list) { fmt = findCipherFormat(v); if (fmt) break; }
@@ -680,6 +776,7 @@
     opts = opts || {};
     if (!fullUrl || typeof fullUrl !== "string" || fullUrl.indexOf("googlevideo") === -1) return;
     if (/[?&]sabr=1(?:&|$)/.test(fullUrl)) return; // S-ABR control endpoint, not a media URL
+    if (fullUrl.indexOf("manifest.googlevideo.com") !== -1) return; // HLS manifest endpoint, not media
     const meta = opts.meta || {};
     if (meta.session) ytLastSession = meta.session;
     let itag = meta.itag || "", mime = meta.mime || "", ms = meta.ms || "", mm = meta.mm || "";
@@ -1450,12 +1547,12 @@
     const kinds = tracksBytes.map((b) => trackKind(b));
     const vIdx = kinds.indexOf("video");
     const aIdx = kinds.indexOf("audio");
-    if (vIdx === -1 || aIdx === -1) return null;
+    if (vIdx === -1 || aIdx === -1) { diag("mse-mux-null", { why: "kind", kinds: kinds.join("/") }); return null; }
     const vb = tracksBytes[vIdx];
     const ab = tracksBytes[aIdx];
     const vMoov = findBox(vb, "moov");
     const aMoov = findBox(ab, "moov");
-    if (!vMoov || !aMoov) return null;
+    if (!vMoov || !aMoov) { diag("mse-mux-null", { why: "moov", v: !!vMoov, a: !!aMoov, vBytes: vb.length, aBytes: ab.length }); return null; }
     // Extract trak payloads: find <trak>...</trak> inside each moov.
     function trakOf(trackBytes, moov) {
       const s = trackBytes.subarray(moov.start, moov.start + moov.size);
@@ -1474,7 +1571,7 @@
     }
     const vt = trakOf(vb, vMoov);
     const at = trakOf(ab, aMoov);
-    if (!vt || !at) return null;
+    if (!vt || !at) { diag("mse-mux-null", { why: "trak", vt: !!vt, at: !!at }); return null; }
     // Build a combined moov: take video moov header, replace its trak.
     function box(type, ...parts) {
       let total = 8;
@@ -1554,7 +1651,12 @@
     } else {
       tracks.forEach((ab, i) => {
         const blob = new Blob([ab], { type: "video/mp4" });
-        const suffix = tracks.length > 1 ? "_" + (i + 1) : "";
+        let suffix = "";
+        if (tracks.length > 1) {
+          let k2 = "";
+          try { k2 = trackKind(ab); } catch (e) {}
+          suffix = "_" + (k2 === "video" ? "video" : k2 === "audio" ? "audio" : String(i + 1));
+        }
         saveBlob(blob, base + suffix + ".mp4");
       });
       const totalBytes = tracks.reduce((s, ab) => s + ab.byteLength, 0);
