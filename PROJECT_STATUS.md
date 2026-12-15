@@ -52,7 +52,7 @@
 - `README.md`：繁體中文 / English 雙語版（功能、限制、安裝、使用、架構）。
 
 ## 已知限制
-- **YouTube 完整下載需「先播放幾秒」**（讓 player 發出 chunk 請求，攔截到簽名網址後才出現可下 item）；但若只攔截到 `sabr=1` 控制端點（舊版主路無法用），擴充會改走「被動 MSE 導出」：不再驅動播放，只輸出頁面已緩衝的內容。開面板即下載可能還沒抓到。
+- **YouTube 完整下載**：會自動解 `signatureCipher`（如 itag=18 progressive）→ 重組簽名 URL；也可**先播放幾秒**（讓 player 發出 chunk 請求，攔截到簽名網址後才出現可下 item）；但若只攔截到 `sabr=1` 控制端點（舊版主路無法用），擴充會改走「被動 MSE 導出」：不再驅動播放，只輸出頁面已緩衝的內容。開面板即下載可能還沒抓到。
 - 若頁面 player 在 document_start 前就存了 `fetch` 引用（極罕見），可能漏抓 → 目前未見。
 - 多畫質：抓到幾個 chunk base 就出幾個 item（Video/Audio 分類）；adaptive 音影分兩檔（未做 mux）。
 - 純 MSE 無播放清單時，請改用 MSE 項目下載：下載前會主動播放 `<video>` 到結尾，合併所有唯一 chunk（不再只依賴已緩衝視窗）。
@@ -124,7 +124,7 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
 - `README.md`: bilingual Traditional Chinese / English (features, limitations, installation, usage, architecture).
 
 ## Known limitations
-- **Complete YouTube download requires "playing a few seconds" first** (let the player issue chunk requests; items appear only after a signed URL is captured) — but if only the `sabr=1` S-ABR control endpoint is captured (the old main path cannot use it), the extension falls back to passive MSE export: it no longer drives the `<video>`; it only outputs what the page has already buffered. Downloading immediately on panel open may not have caught one yet.
+- **Complete YouTube download**: the `signatureCipher` (e.g. itag=18 progressive) is solved automatically via the yt-dlp/ejs solver (MAIN world vendor bundles + boot bridge) — alternatively it requires "playing a few seconds" first (let the player issue chunk requests; items appear only after a signed URL is captured) — but if only the `sabr=1` S-ABR control endpoint is captured (the old main path cannot use it), the extension falls back to passive MSE export: it no longer drives the `<video>`; it only outputs what the page has already buffered. Downloading immediately on panel open may not have caught one yet.
 - If the page player saved a `fetch` reference before document_start (rare), capture may be missed → not seen so far.
 - Multiple qualities: one item per captured chunk base (Video/Audio classification); adaptive audio/video are separate files (no mux yet).
 - Pure MSE without a playlist can still be downloaded fully: the extension plays the `<video>` to the end and merges all unique chunks.

@@ -25,7 +25,7 @@ Check what the page is playing and download it in one click so you can watch it 
 
 ### 限制
 
-- YouTube 完整下載需**先播放幾秒**（讓播放器發出 chunk 請求，攔截到簽名網址後才產生可下項目）。
+- YouTube 完整下載：會自動解 `signatureCipher`（如 itag=18 progressive），重組可下載的簽名 URL；也可**先播放幾秒**（讓播放器發出 chunk 請求，攔截到簽名網址後才產生可下項目）。
 - 複合式音訊＋視訊（adaptive 分檔）音影分兩檔，尚未自動合併（未做 mux）。
 - YouTube S-ABR 控制端點（`sabr=1`）不是媒體 URL，本擴充不會將其建卡或下載；若完整 MSE 收集被觸發，收集期間頁面會播放。
 - 純 MSE 無播放清單時，請改用 MSE 項目下載：下載前會主動播放 `<video>` 到結尾，合併所有唯一 chunk（不再只依賴已緩衝視窗）。
@@ -57,7 +57,7 @@ Check what the page is playing and download it in one click so you can watch it 
 - 🔍 **Auto-detect page media** — Scans the current page (and all frames) for `<video>`/`<audio>`, Performance resources, and the stream requests the player actually makes.
 - ⬇️ **Complete HLS download** — Fetches the full `.m3u8` playlist, downloads every segment in order, and merges them into a single file (supports AES-128 decryption; CORS handled by the background worker). You can also save just the `.m3u8` playlist.
 - ⏹️ **Progress and cancel** — Progress bar / percentage / segment count while downloading, plus a "✕ Cancel" button that aborts immediately and restores the panel state.
-- 🎬 **Complete YouTube download** — Captures the signed `videoplayback` URLs the player requested (range optional), strips `range`, then fetches the whole file in 2 MB chunks via the background Range proxy (with cookies), and hands it to `chrome.downloads` (download starts in the background). If only the `sabr=1` S-ABR control endpoint is available (the main path can't use it), the extension ignores that URL and falls back to passive MSE export: it no longer drives the `<video>`; it only outputs what the page has already buffered (currently separate audio/video files). Let the page naturally issue its requests (e.g. after you start playback) so a signed URL is captured or buffering has occurred.
+- 🎬 **Complete YouTube download** — Resolves the `signatureCipher` (e.g. itag=18 progressive) via the yt-dlp/ejs solver (MAIN world vendor bundles + `vdl-yt-solver-boot.js` bridge), then captures the signed `videoplayback` URLs the player requested (range optional) and strips `range`, then fetches the whole file in 2 MB chunks via the background Range proxy (with cookies), and hands it to `chrome.downloads` (download starts in the background). If only the `sabr=1` S-ABR control endpoint is available (the main path can't use it), the extension ignores that URL and falls back to passive MSE export: it no longer drives the `<video>`; it only outputs what the page has already buffered (currently separate audio/video files). Let the page naturally issue its requests (e.g. after you start playback) so a signed URL is captured or buffering has occurred.
 - 🧩 **MSE / segment completion** — Requested `.ts` / `.m4s` segments are grouped by directory; on download it fills missing segments by incrementing the numeric index until the end (stops after 3 consecutive failures), independent of how much is buffered. Pure MSE blobs are collected by playing the `<video>` to the end and merging all unique deduped chunks into MP4.
 - 📦 **Direct media files** — MP4 / WebM / OGG direct links downloaded via the background worker with `chrome.downloads`.
 - 🛠️ **Panel controls** — Dark panel toggled from the toolbar (no floating button), drag to move, quality picker (Auto/manual), rename, copy URL, ask-where-to-save, filename from page title or URL — settings stored in `chrome.storage.sync`.
@@ -65,7 +65,7 @@ Check what the page is playing and download it in one click so you can watch it 
 
 ### Limitations
 
-- YouTube complete download requires **playing for a few seconds** first, so the player issues chunk requests and a signed URL can be captured.
+- Complete YouTube download: the `signatureCipher` (e.g. itag=18 progressive) is solved automatically via the yt-dlp/ejs solver (MAIN world vendor bundles + boot bridge); alternatively it requires **playing for a few seconds** first, so the player issues chunk requests and a signed URL can be captured.
 - Adaptive separate audio/video tracks are downloaded as separate files (no automatic muxing yet).
 - YouTube S-ABR control endpoints (`sabr=1`) are not media URLs: the extension will not create cards or downloads for them; if full MSE collection is triggered, the page will play during collection.
 - Pure MSE without a playlist can still be downloaded fully: the extension plays the `<video>` to the end and merges all unique chunks.

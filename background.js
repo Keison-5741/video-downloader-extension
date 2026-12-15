@@ -27,10 +27,25 @@ function sanitizeFilename(name, fallback) {
   return s || fallback || "video";
 }
 
+async function swFetch(url, headers) {
+  // Signed googlevideo URLs need no cookies; credentials:"include" from the
+  // extension origin triggers CORS rejection ("Failed to fetch"). Try omit
+  // first, then include as a fallback.
+  try {
+    return await fetch(url, { credentials: "omit", cache: "no-store", headers });
+  } catch (e1) {
+    try {
+      return await fetch(url, { credentials: "include", cache: "no-store", headers });
+    } catch (e2) {
+      throw new Error(String(e2 && e2.name || "fetch") + ": " + String(e2 && e2.message || e2));
+    }
+  }
+}
+
 async function fetchAsBase64(url, referer) {
   const headers = {};
   if (referer) headers.Referer = referer;
-  const res = await fetch(url, { credentials: "include", cache: "no-store", headers });
+  const res = await swFetch(url, headers);
   if (!res.ok) {
     return { ok: false, status: res.status, error: "HTTP " + res.status };
   }
@@ -47,7 +62,7 @@ async function fetchAsBase64(url, referer) {
 async function fetchRangeAsBase64(url, referer, start, end) {
   const headers = { Range: "bytes=" + start + "-" + end };
   if (referer) headers.Referer = referer;
-  const res = await fetch(url, { credentials: "include", cache: "no-store", headers });
+  const res = await swFetch(url, headers);
   if (!res.ok) {
     return { ok: false, status: res.status, error: "HTTP " + res.status };
   }
@@ -183,6 +198,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const r = await fetchAsBase64(msg.url, msg.referer);
         sendResponse({ ok: true, result: r });
       } catch (e) {
+        diagAdd(new Date().toISOString() + " bg-fetch-failed " + String(e && e.message || e));
         sendResponse({ ok: true, result: { ok: false, error: String(e && e.message || e) } });
       }
     })();
@@ -195,6 +211,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const r = await fetchRangeAsBase64(msg.url, msg.referer, msg.start, msg.end);
         sendResponse({ ok: true, result: r });
       } catch (e) {
+        const host = (() => { try { return new URL(msg.url).hostname; } catch (_) { return "?"; } })();
+        diagAdd(new Date().toISOString() + " bg-fetch-range-failed host=" + host + " " + String(e && e.message || e));
         sendResponse({ ok: true, result: { ok: false, error: String(e && e.message || e) } });
       }
     })();
