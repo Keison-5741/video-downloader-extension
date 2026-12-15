@@ -390,6 +390,42 @@
     return null;
   }
 
+  function findPlayerScriptSrc() {
+    const scripts = document.querySelectorAll("script[src]");
+    for (const s of scripts) { const src = s.getAttribute("src") || ""; if (/\/s\/player\/.*base\.js/.test(src)) return src; }
+    return null;
+  }
+  async function fetchText(url) {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error("fetch failed " + url + " status=" + r.status);
+    return r.text();
+  }
+  async function fetchPlayerSrc() {
+    const src = findPlayerScriptSrc(); if (!src) throw new Error("player js not found");
+    return fetchText(new URL(src, location.href).href);
+  }
+  async function resolveYtSignatureCipher(cipherStr) {
+    const q = new URLSearchParams(cipherStr);
+    const s = q.get("s");
+    if (!s) throw new Error("cipher missing s");
+    const url = q.get("url");
+    if (!url) throw new Error("cipher missing url");
+    const nParam = new URL(url).searchParams.get("n");
+    const player = await fetchPlayerSrc();
+    const id = "vdlys" + Math.random().toString(36).slice(2);
+    return new Promise((resolve, reject) => {
+      const handler = (ev) => {
+        if (ev.data && ev.data.type === "vdl:yt-solve-result" && ev.data.id === id) {
+          window.removeEventListener("message", handler);
+          if (ev.data.ok) resolve(ev.data.url);
+          else reject(new Error(ev.data.error || "solve failed"));
+        }
+      };
+      window.addEventListener("message", handler);
+      window.postMessage({ type: "vdl:yt-solve", id, player, cipher: cipherStr }, "*");
+    });
+  }
+
   function captureYtThumb() {
     let v = null;
     try { v = document.querySelector("video"); } catch (e) {}
@@ -406,6 +442,21 @@
         ytMeta.duration = resp.videoDetails.lengthSeconds ? parseFloat(resp.videoDetails.lengthSeconds) : 0;
         ytMeta.loaded = true;
         items.forEach((i) => { if (i.ytStream) { i.title = ytMeta.title; i.duration = ytMeta.duration; } });
+        // Try to resolve a signatureCipher format (e.g. itag=18) into a
+        // direct, fully-signed videoplayback URL without any playback.
+        try {
+          const sd = resp.streamingData || {};
+          let fmt = null;
+          for (const arr of [sd.formats || [], sd.adaptiveFormats || []]) {
+            const f = arr.find((x) => x.signatureCipher);
+            if (f) { fmt = f; break; }
+          }
+          if (fmt && fmt.signatureCipher) {
+            resolveYtSignatureCipher(fmt.signatureCipher).then((url) => {
+              addYtStreamUrl(url);
+            }).catch((e) => { diag("yt-sig-solve-failed", { error: e.message }); });
+          }
+        } catch (e) {}
       }
     } catch (e) {}
   }
@@ -433,8 +484,8 @@
       mime = (q.match(/[?&]mime=([^&]+)/) || [])[1] || "";
       const ms = (q.match(/[?&]ms=([^&]+)/) || [])[1] || "";
       const mm = (q.match(/[?&]mm=([^&]+)/) || [])[1] || "";
-      const isAudio = /au/.test(ms) && !/vi/.test(ms);
-      const isVideo = /vi/.test(ms) || (mm && mm.indexOf("video") !== -1);
+      const isAudio = /au/.test(ms) && !/vi/.test(ms) && itag !== "18";
+      const isVideo = /vi/.test(ms) || (mm && mm.indexOf("video") !== -1) || itag === "18" || /video/.test(mime);
       if (isAudio) { tag = "AUD"; label = "Audio"; kind = "ogg"; }
       else if (isVideo) { tag = "VID"; label = "Video"; }
       if (!isAudio && mm.indexOf("webm") !== -1) kind = "webm";
