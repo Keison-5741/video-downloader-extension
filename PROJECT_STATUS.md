@@ -466,3 +466,56 @@ const isAudio = /au/.test(ms) && !/vi/.test(ms) && itag !== "18";
 - **mux init segment**：本輪全走串流下載、沒觸發 MSE → `mse-forensics` 還沒拿到資料。
 - **單檔**：VID+AUD 兩卡兩檔（DASH 本質）→ mux 或 future。
 - `sess:"N"` 未解（不阻塞了 — visionos URL 免 session）。
+
+---
+
+## 第三輪半之四（2026-12-15）：diag #5 → 混合容器＋findBox 自我击破（v1.1.6）
+
+### diag #5（13:58、12 條、按 blob 卡走 MSE）
+
+`mse-forensics` 首次出機：
+
+```
+?|49|715455|-|-|1a 45 df a3 9f 42 86 81 01 42 f7        ← buffer 0：EBML/WebM
+?|78|1606254|ftyp|moov|00 00 00 1c 66 74 79 70 64 61 73  ← buffer 1：MP4 ftyp-dash
+```
+
+curl 真 URL 對照（ytdlp-v.json）：
+
+| itag | codec | head |
+|---|---|---|
+| 137 | avc1 | `ftyp dash…iso6 avc1 mp41` ＋ moov@28 |
+| 399 | av01 | `ftyp dash…iso6 av01 mp41` ＋ moov@28 |
+| 140 | mp4a | `ftyp dash…iso6 mp41` ＋ moov@28 |
+| 248 | vp9 | EBML `1a 45 df a3…webm` |
+| 251 | opus | EBML（`clen=12072337`＝使用者 13:42 下載檔 ✓ 完整） |
+
+→ **MSE 兩軌＝MP4＋WebM 混合容器**（一條 ftyp-dash、一條 EBML）。
+
+### 三個 Bug
+
+1. **findBox 自我击破**：forensics（無腦 pattern、不驗 size）看到 moov✓；findBox 同一 pattern **第一次命中驗證 size 失敗就 `break` 整個迴圈** → 樣本資料裡的假 "moov" 字樣擊殺掃描 → `moov:false`×4。
+2. **`sb.mimeType` 空**（SABR/managed）→ forensics 首欄 `?`、kindHints 全死。
+3. **trackKind 只認 MP4 box** → EBML 軌必然 null → `kinds:"/"` → mux-null → fallback **兩軌硬編碼 `.mp4`＋`video/mp4`**（WebM 軌也誤標）→ id 1333/1334 → USER_CANCELED×2。
+
+### items=[blob]：VID/AUD 卡又不見
+
+13:58 測試時 v1.1.5 是否已載入無法確認（push→pull→reload→F5 時間軸很緊）→ 加 `yt-harvest` diag（src/vids/auds/itags/vid）下輪揭曉。
+
+### v1.1.6 變更
+
+1. **P1 findBox chain-walker**：先從 offset 0 走 box 鏈（size/type 逐箱驗證，假陽性直接跳過），斷鏈才退 unanchored pattern scan（**continue 不 break**）。
+2. **P2 trackKind EBML-aware**：`1A 45 DF A3` 頭 → CodecID pattern scan（V_VP8/V_VP9/V_AV1→video；A_OPUS/A_VORBIS/…→audio；Tracks 在 clusters 之前，首命中即本軌）；無 moov 時 **ftyp brands fallback**（avc1/av01→video）；diag 加 `container/brands/bytes`。
+3. **P3 fallback 副檔名**：per-track 容器探測 → `.webm`/`.mp4`＋Blob type 對齊。
+4. **P4 `yt-harvest` diag**：harvest 結果（含 plain:0 路徑）＋ currentVideoKey。
+5. 單測 T1-T5 全過（假 moov 擊殺場景、webm audio/video、brands、真 137 head）。
+
+### v1.1.7 路線圖：opus EBML→MP4 remux（單檔）
+
+ffmpeg 實測模板（probe251.webm → probe251.mp4）：
+
+- **dOps box 19B**：`00 00 00 13 64 4f 70 73 | 00 02 01 38 00 00 bb 80 00 00 00 00 00 00`
+  ＝ Version 0 / Channels 2 / PreSkip 312 / SampleRate 48000(BE) / Gain 0 / Mapping 0
+- **stsd sample entry fourcc＝`opus`**（75B，含 dOps 子箱）
+- 需做：EBML cluster  walked → SimpleBlock → Opus packets＋timestamps → stts/stsz/stco；trak 組裝；video 軌 moov/fragments 沿用现有 muxIntoSingle 骨幹。
+- 前置：下輪 diag 確認 buffer 0/1 誰影誰音（`mse-track-kind {container:"webm", kind:…}`）。

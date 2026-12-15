@@ -588,7 +588,7 @@
   // the best audio; runner-ups join the matching card's pool as replay seeds.
   function harvestYtPlainUrls(resp, src) {
     const plain = ytPlainUrlFormats(resp);
-    if (!plain.length) return 0;
+    if (!plain.length) { diag("yt-harvest", { src, plain: 0, vid: currentYtVideoKey() || "(none)" }); return 0; }
     diag("yt-plain-urls", { src, n: plain.length, itags: plain.slice(0, 12).map((x) => x.itag).join(",") });
     const vids = plain.filter((f) => /^video\//.test(f.mimeType || ""))
       .sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
@@ -606,6 +606,10 @@
       addYtStreamUrl(auds[0].url, { meta: { itag: String(auds[0].itag || ""), mime: auds[0].mimeType || "", hasSig: true } });
       auds.slice(1, 3).forEach((f) => pushSeed(f, "AUD"));
     }
+    diag("yt-harvest", { src, plain: plain.length, vids: vids.length, auds: auds.length,
+      vid: currentYtVideoKey() || "(none)",
+      vidItag: vids.length ? String(vids[0].itag || "") : "", audItag: auds.length ? String(auds[0].itag || "") : "",
+      vidMime: vids.length ? (vids[0].mimeType || "") : "", audMime: auds.length ? (auds[0].mimeType || "") : "" });
     return plain.length;
   }
 
@@ -1517,23 +1521,73 @@
   }
 
   function findBox(bytes, type) {
-    const tag = type.split("").map((c) => c.charCodeAt(0));
-    for (let i = 0; i + 8 <= bytes.length - 4; i++) {
-      if (bytes[i + 4] === tag[0] && bytes[i + 5] === tag[1] && bytes[i + 6] === tag[2] && bytes[i + 7] === tag[3]) {
-        const size32 = (bytes[i] << 24) | (bytes[i + 1] << 16) | (bytes[i + 2] << 8) | bytes[i + 3];
-        const size = size32 === 1 ? Number((BigInt(bytes[i + 8]) << 56n) | (BigInt(bytes[i + 9]) << 48n) | (BigInt(bytes[i + 10]) << 40n) | (BigInt(bytes[i + 11]) << 32n) | (BigInt(bytes[i + 12]) << 24n) | (BigInt(bytes[i + 13]) << 16n) | (BigInt(bytes[i + 14]) << 8n) | BigInt(bytes[i + 15])) : size32;
+    // Chain-walk the ISO-BMFF box tree from offset 0 first. The old
+    // pattern-scan broke on the first "moov" hit whose size looked invalid —
+    // diag #5: a stray pattern inside sample data killed the scan, so
+    // trackKind said moov:false while the byte forensics saw it. Fallback:
+    // unanchored pattern scan (the buffer may not start on a box boundary)
+    // that continues past invalid hits instead of breaking.
+    const tag = [type.charCodeAt(0), type.charCodeAt(1), type.charCodeAt(2), type.charCodeAt(3)];
+    let i = 0;
+    while (i + 8 <= bytes.length) {
+      let size = (bytes[i] << 24) | (bytes[i + 1] << 16) | (bytes[i + 2] << 8) | bytes[i + 3];
+      let hdr = 8;
+      if (size === 1) {
+        if (i + 16 > bytes.length) break;
+        size = Number((BigInt(bytes[i + 8]) << 56n) | (BigInt(bytes[i + 9]) << 48n) | (BigInt(bytes[i + 10]) << 40n) | (BigInt(bytes[i + 11]) << 32n) | (BigInt(bytes[i + 12]) << 24n) | (BigInt(bytes[i + 13]) << 16n) | (BigInt(bytes[i + 14]) << 8n) | BigInt(bytes[i + 15]));
+        hdr = 16;
+      } else if (size === 0) {
+        size = bytes.length - i;
+      }
+      if (size < hdr || i + size > bytes.length) break;
+      if (bytes[i + 4] === tag[0] && bytes[i + 5] === tag[1] && bytes[i + 6] === tag[2] && bytes[i + 7] === tag[3]) return { start: i, size, header: hdr };
+      i += size;
+    }
+    for (let j = 0; j + 8 <= bytes.length - 4; j++) {
+      if (bytes[j + 4] === tag[0] && bytes[j + 5] === tag[1] && bytes[j + 6] === tag[2] && bytes[j + 7] === tag[3]) {
+        const size32 = (bytes[j] << 24) | (bytes[j + 1] << 16) | (bytes[j + 2] << 8) | bytes[j + 3];
+        const size = size32 === 1 ? Number((BigInt(bytes[j + 8]) << 56n) | (BigInt(bytes[j + 9]) << 48n) | (BigInt(bytes[j + 10]) << 40n) | (BigInt(bytes[j + 11]) << 32n) | (BigInt(bytes[j + 12]) << 24n) | (BigInt(bytes[j + 13]) << 16n) | (BigInt(bytes[j + 14]) << 8n) | BigInt(bytes[j + 15])) : size32;
         const hdr = size32 === 1 ? 16 : 8;
-        if (size >= hdr && i + size <= bytes.length) return { start: i, size, header: hdr };
-        break;
+        if (size >= hdr && j + size <= bytes.length) return { start: j, size, header: hdr };
       }
     }
     return null;
   }
+  function ftypBrands(bytes) {
+    if (!(bytes[4] === 102 && bytes[5] === 116 && bytes[6] === 121 && bytes[7] === 112)) return "";
+    let s = "";
+    for (let i = 16; i + 4 <= Math.min(bytes.length, 64); i += 4) {
+      const t = String.fromCharCode(bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+      if (!/^[A-Za-z0-9]{4}$/.test(t)) break;
+      s += t + " ";
+    }
+    return s.trim();
+  }
+  function webmCodecKind(bytes) {
+    // WebM/Matroska: CodecID sits in the Tracks element, which precedes the
+    // clusters, so the first pattern hit in the head is the track's codec.
+    const lim = Math.min(bytes.length, 1 << 18);
+    const txt = new TextDecoder("latin1").decode(bytes.subarray(0, lim));
+    const iv = txt.search(/V_VP8|V_VP9|V_AV1|V_AV01/);
+    const ia = txt.search(/A_OPUS|A_VORBIS|A_FLAC|A_AC3|A_EAC3|A_AAC|A_LPCM/);
+    if (iv >= 0 && (ia < 0 || iv < ia)) return "video";
+    if (ia >= 0) return "audio";
+    return null;
+  }
   function trackKind(bytes) {
+    // WebM track: EBML head 1A 45 DF A3 (diag #5: buffer 0 was WebM and the
+    // MP4-only scan could never classify it).
+    if (bytes.length > 4 && bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+      const k = webmCodecKind(bytes);
+      diag("mse-track-kind", { container: "webm", kind: k, bytes: bytes.length });
+      return k;
+    }
     const moov = findBox(bytes, "moov");
     if (!moov) {
       const moof0 = findBox(bytes, "moof");
-      diag("mse-track-kind", { moov: false, moof: !!moof0, bytes: bytes.length });
+      const brands = ftypBrands(bytes);
+      diag("mse-track-kind", { moov: false, moof: !!moof0, bytes: bytes.length, brands: brands.slice(0, 40) });
+      if (/avc1|avc3|hev1|hvc1|vp09|vp9|av01/.test(brands)) return "video";
       return null;
     }
     const moof = findBox(bytes, "moof");
@@ -1543,7 +1597,7 @@
     const text = new TextDecoder("latin1").decode(s.slice(0, 200000));
     if (/\b(avc1|avc3|hev1|hvc1|vp09|vp9|av01)\b/.test(text)) foundVideo = true;
     if (/\b(mp4a|opus|ac-3|ec-3)\b/.test(text)) foundAudio = true;
-    diag("mse-track-kind", { moof: !!moof, video: foundVideo, audio: foundAudio });
+    diag("mse-track-kind", { moof: !!moof, video: foundVideo, audio: foundAudio, bytes: bytes.length });
     if (foundVideo && !foundAudio) return "video";
     if (foundAudio && !foundVideo) return "audio";
     return null;
@@ -1677,7 +1731,9 @@
       toast("已存合併 fMP4（" + (muxed.bytes / 1048576).toFixed(1) + " MB，" + (full ? "完整收集" : "已緩衝部分") + "）");
     } else {
       tracks.forEach((ab, i) => {
-        const blob = new Blob([ab], { type: "video/mp4" });
+        // Per-container type/ext: diag #5 showed a WebM track saved as .mp4.
+        const isWebm = ab.length > 3 && ab[0] === 0x1a && ab[1] === 0x45 && ab[2] === 0xdf && ab[3] === 0xa3;
+        const blob = new Blob([ab], { type: isWebm ? "video/webm" : "video/mp4" });
         let suffix = "";
         if (tracks.length > 1) {
           let k2 = "";
@@ -1685,7 +1741,7 @@
           if (!k2) { const hh = hints[i] || ""; k2 = /audio/i.test(hh) ? "audio" : /video/i.test(hh) ? "video" : ""; }
           suffix = "_" + (k2 === "video" ? "video" : k2 === "audio" ? "audio" : String(i + 1));
         }
-        saveBlob(blob, base + suffix + ".mp4");
+        saveBlob(blob, base + suffix + "." + (isWebm ? "webm" : "mp4"));
       });
       const totalBytes = tracks.reduce((s, ab) => s + ab.byteLength, 0);
       const mb = (totalBytes / 1048576).toFixed(1);
