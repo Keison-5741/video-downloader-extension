@@ -2299,8 +2299,9 @@
     if (item.ytStream) {
       // Strategy ladder (SW Range header / page Range header / page query
       // range) fetches the file from the captured signed seeds; the bytes are
-      // then handed to chrome.downloads as a data URL. Files > 200 MB stream
-      // to disk via File System Access instead of one giant base64 message.
+      // then handed to chrome.downloads: <= 45 MB as one data URL message,
+      // > 45 MB via File System Access (gesture permitting) or an anchor-click
+      // blob — runtime.sendMessage caps messages at 64 MiB (v1.1.10).
       if (item._btn) item._btn.disabled = true;
       item._downloading = true;
       const ac = new AbortController();
@@ -2325,7 +2326,19 @@
         const file = buildFilename(item, ext);
         diag("yt-stream-downloaded", { bytes: b.length, via: r.via, ext, file });
         setProgress(item, 100, "下載中 100%");
-        if (b.length > 200 * 1048576 && window.showSaveFilePicker) {
+        // v1.1.10 handoff ladder. Diag #9: itag 299 = 105 MB -> 140 MB base64
+        // data URL blew runtime.sendMessage's 64 MiB cap (TypeError at the
+        // vdl:download-url hop), and the FSA path can't rescue it because
+        // transient user activation expires during a multi-second fetch.
+        //   <= 45 MB raw -> proven single data URL message (saveAs etc.)
+        //   >  45 MB     -> picker when the gesture is still alive, else the
+        //                   content-realm blob + anchor click (saveBlob) —
+        //                   the mechanism the MSE path proved live (ids
+        //                   1349/1350/1352), no message-size cap at all.
+        const dMime = /^(video|audio)\/[a-z0-9.+-]+/i.test(item.mime || "") ? item.mime.split(";")[0].trim()
+          : ext === "webm" ? "video/webm" : ext === "m4a" ? "audio/mp4" : "video/mp4";
+        const BIG = 45 * 1048576;
+        if (b.length > BIG && window.showSaveFilePicker) {
           try {
             const fh = await window.showSaveFilePicker({ suggestedName: file });
             const w = await fh.createWritable();
@@ -2338,12 +2351,16 @@
             diag("yt-stream-picker-failed", { error: String(e && e.message || e) });
           }
         }
+        if (b.length > BIG) {
+          saveBlob(new Blob([b], { type: dMime }), file);
+          diag("yt-stream-anchor-saved", { bytes: b.length, file, mime: dMime });
+          toast("已開始下載 " + file + "（" + (b.length / 1048576).toFixed(1) + " MB）");
+          return;
+        }
         // base64 data URL handoff — chrome.downloads handles the rest.
         let bin = "";
         const CH = 8192;
         for (let i = 0; i < b.length; i += CH) bin += String.fromCharCode.apply(null, b.subarray(i, i + CH));
-        const dMime = /^(video|audio)\/[a-z0-9.+-]+/i.test(item.mime || "") ? item.mime.split(";")[0].trim()
-          : ext === "webm" ? "video/webm" : ext === "m4a" ? "audio/mp4" : "video/mp4";
         const dataUrl = "data:" + dMime + ";base64," + btoa(bin);
         const rr = await sendBg({
           type: "vdl:download-url",

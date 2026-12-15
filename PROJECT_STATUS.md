@@ -674,3 +674,43 @@ Reload → F5 → 播 10–30 秒：
 - blob 卡被 ytBlobHidden 收起（有 ytStream 卡時）→ 點 VID 卡走串流路徑、點 blob 卡走 MSE 路徑都通
 - 4 buffers 情境 → 單一 `.webm`（N-track webmMux）
 - 若 harvest 還有炸點 → `yt-harvest-failed {error}` 直接給解答
+
+---
+
+## 第三輪半之八（2026-12-15）：diag #9 → 卡回來了＋64MiB 大蟲（v1.1.10）
+
+### diag #9（15:30、54 條）— v1.1.9 三線全開花
+
+**items: AUD｜VID｜blob — 卡片迴歸** 🎉
+
+- `yt-stream-capture` **首次開火** ×2：VID itag 299（avc1.64002A 1080p60 mp4、clen 105,456,567）＋AUD itag 251（opus webm、clen 2,701,576）
+- `yt-harvest` **首次開火**：`{plain:17, vids:12, auds:5}` — 17＝12 影像＋5 音訊（「前 12 個 itag 全 video-only」之謎揭曉）
+- TDZ 修確認（git blame：diag 行 31629f6/v1.1.5 vs const 行 a36f32f）
+
+**AUD 卡實測全通**：339ms fetch 2.7MB（via sw）→ `bg-download-ok id=1351`（3.6M chars data URL）→ complete ✅
+
+**VID 卡**：9.7 秒 fetch 完 105MB → 💥 `yt-stream-bg-result {ok:false, error:"Message exceeded maximum allowed size of 64MiB"}` → `yt-stream-failed-fallback` → self-heal → 重新 harvest（卡片去重 ✓）→ MSE → **`mse-webm-mux-ok {bytes:34,731,135, clusters:20, bufs:2}`**（`bufs` 欄位＝v1.1.9 執行證據）→ id=1352 complete（34.7MB、只有 29.4 秒 buffered）
+
+### 🐛 64MiB 大蟲解剖
+
+- 唯一爆點＝最後一段 handoff：content `btoa(105MB)` → 140MB data URL → 單條 `vdl:download-url` message
+- chunk fetch 段沒事（`YT_STREAM_CHUNK=4MB`，每段 message ~5.3MB base64）
+- **FSA >200MB 路徑救不了**：`showSaveFilePicker` 要 transient user activation（~5s），fetch 跑了 9.7s → activation 過期 → SecurityError → 掉回 data URL → 炸。**48–200MB 是未探帶**
+- `saveBlob`（MSE 路徑）＝content realm blob＋anchor click → 不經 runtime.sendMessage → **無上限**（id 1349/1350/1352 三度實證，含 34.7MB）
+
+### v1.1.10 修法：handoff ladder（content.js only，background 零改動）
+
+```
+<= 45MB raw  -> data URL 單條 message（45MiB→60MiB base64，留 4MiB 餘量；saveAs/ext 語義保留）
+>  45MB      -> showSaveFilePicker（gesture 還活著時）
+              -> 否則 saveBlob（anchor click，MSE 路徑實證機制，任意大小）
+```
+
+- 新 diag `yt-stream-anchor-saved {bytes, file, mime}`；`bg-download-changed` 照常給 id
+- 離線驗證：ladder 模擬 9/9、Blob([105MB u8]) size OK、45MiB base64 邊界 60MiB < 64MiB
+- 已知取捨：>45MB 忽略 saveAs 設定（anchor 靜默存 Downloads）；picker 成功時才有檔案選位
+- Future：>300MB 想零内存双持＝pre-picked FSA handle 串流寫盤（未做）
+
+### 實機測試（diag #10）
+
+點 VID 卡（105MB）：expect `yt-stream-anchor-saved {bytes:105456567}`（或 picker）→ `bg-download-changed id=NNNN complete` → Downloads 裡完整 105MB mp4（ffprobe 應見 683.8 秒、avc1 high）
