@@ -2,7 +2,7 @@
 
 [繁體中文](#繁體中文) | [English](#english)
 
-更新：2026-12-14
+更新：2026-12-15
 
 ---
 
@@ -52,7 +52,8 @@
 - `README.md`：繁體中文 / English 雙語版（功能、限制、安裝、使用、架構）。
 
 ## 已知限制
-- **YouTube 完整下載**：會自動解 `signatureCipher`（如 itag=18 progressive）→ 重組簽名 URL；也可**先播放幾秒**（讓 player 發出 chunk 請求，攔截到簽名網址後才出現可下 item）；但若只攔截到 `sabr=1` 控制端點（舊版主路無法用），擴充會改走「被動 MSE 導出」：不再驅動播放，只輸出頁面已緩衝的內容。開面板即下載可能還沒抓到。
+- **YouTube 完整下載（⚠️ 目前未通）**：`signatureCipher` 自動解簽路（`content.js` → MAIN world boot → yt-dlp/ejs solver）離線已驗證（`curl --range` 回 206），但**在瀏覽器實測仍走不到**：trace diag 顯示 `resp:true, n:1`（有 parse 到一個 `ytInitial_playerResponse`）但 `fmt:false`（該 response 沒有含 `signatureCipher` 的 format），故 `yt-sig-solve-start` / `yt-solver-loaded` 從未出現。能下到 VID 卡的 URL 是未簽名的 videoplayback 擷取，Range 抓取 `Failed to fetch`（SW 與頁面直連皆然）；失敗時 fallback 至被動 MSE 導出。詳見〈失敗方案〉新增記錄。
+- **仍可用**：先播放幾秒讓 player 發 chunk 請求攔截到已簽名網址（網路攔截路）→ VID/AUD 卡下載；或 blob 卡被動 MSE 導出（只出已緩衝片段，非完整檔）。
 - 若頁面 player 在 document_start 前就存了 `fetch` 引用（極罕見），可能漏抓 → 目前未見。
 - 多畫質：抓到幾個 chunk base 就出幾個 item（Video/Audio 分類）；adaptive 音影分兩檔（未做 mux）。
 - 純 MSE 無播放清單時，請改用 MSE 項目下載：下載前會主動播放 `<video>` 到結尾，合併所有唯一 chunk（不再只依賴已緩衝視窗）。
@@ -67,6 +68,11 @@
 5. 若仍是小檔/403 → 開 DevTools Console 貼回 `[VDL-NET]`/`[VDL]` log 與 Downloads 狀態，我再修。
 
 ## 失敗方案（記錄）
+- **【2026-12-15 修復歷程】signatureCipher 解簽在瀏覽器未跑通**：
+  - `tools/yt-sig.mjs` 離線實測 OK（itag=18 解簽、`curl --range 0-1023` → 206；spec 長 104 < `s` 長 105）。MAIN-world boot（`vdl-yt-solver-boot.js` + gl bundles）離線 vm 往返亦 OK。
+  - 實機 diag 三輪定位：①無 `yt-sig-solve-start`（沒叫到 solve）；②加 trace 後 `resp:true, fmt:false`；③改多-response 掃描 + fallback 後仍 `resp:true, n:1, fmt:false, fmt2:false`，即**瀏覽器 parse 到的那一份 `ytInitialPlayerResponse` 本身不含 `signatureCipher`**（疑似 consent/stub 或不同上下文的 response，而非含 formats 的那份）；`respInfo` diag（`sd/fmtN/cipherN/keys`）已埋（`5cf76a9`）待下一輪確認。
+  - 即便解簽，VID 卡改用網路攔截的未簽名 URL，背景 `fetch-range` 與頁面直連 fetch 皆 `Failed to fetch`（已加 SW `credentials:omit` 優先 + 頁面直連 fallback + host diag；仍失敗）。疑因：該 URL 未經簽名，googlevideo 直接拒絕/無 CORS。
+  - 結論：**未通**。攸關卡點是〈readYtPlayerResponse 如何取得「含 streamingData 的那份 response」〉與〈未簽名 URL 不可下〉兩點；`refresh-yt-meta` trace 與 `respInfo` diag 保留待續查。
 - **MSE 抓完整影片**：YouTube 滑動緩衝窗口，本質做不到 → 棄。
 - **解 signatureCipher（ytdl-core 式）**：2026 簽名改 HMAC，markers 失效 → 棄（改網路攔截）。
 - **S-ABR manifest 解析**：私有 Umpire 二進位協議，盲做風險高 → 棄（改網路攔截）。
@@ -78,7 +84,7 @@
 
 # PROJECT_STATUS — video_downloader: a Chrome extension modeled on Video Download Helper
 
-Last updated: 2026-12-14
+Last updated: 2026-12-15
 
 ## Current goal
 Model it on "Video Download Helper": detect the page's media and download from a dark panel in one click. **Key requirement: YouTube must download as a complete file, not a 133KB fragment.**
@@ -124,7 +130,8 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
 - `README.md`: bilingual Traditional Chinese / English (features, limitations, installation, usage, architecture).
 
 ## Known limitations
-- **Complete YouTube download**: the `signatureCipher` (e.g. itag=18 progressive) is solved automatically via the yt-dlp/ejs solver (MAIN world vendor bundles + boot bridge) — alternatively it requires "playing a few seconds" first (let the player issue chunk requests; items appear only after a signed URL is captured) — but if only the `sabr=1` S-ABR control endpoint is captured (the old main path cannot use it), the extension falls back to passive MSE export: it no longer drives the `<video>`; it only outputs what the page has already buffered. Downloading immediately on panel open may not have caught one yet.
+- **Complete YouTube download (⚠️ still broken)**: the `signatureCipher` auto-solve path (`content.js` → MAIN-world boot → yt-dlp/ejs solver) is verified offline (`curl --range` → 206), but in a real browser it never runs: trace diag shows `resp:true, n:1` (one `ytInitialPlayerResponse` parsed) with `fmt:false` (its formats carry no `signatureCipher`), so `yt-sig-solve-start` / `yt-solver-loaded` never appear. The VID card's URL is an unsigned captured `videoplayback`; its Range fetch fails with `Failed to fetch` (both SW and direct page fetch); the extension then falls back to passive MSE export. See the new entry under Dead ends.
+- **Still usable**: play a few seconds so the player issues chunk requests and a signed URL is captured (network-interception path) → VID/AUD download; or the blob card's passive MSE export (buffered fragments only, not the full file).
 - If the page player saved a `fetch` reference before document_start (rare), capture may be missed → not seen so far.
 - Multiple qualities: one item per captured chunk base (Video/Audio classification); adaptive audio/video are separate files (no mux yet).
 - Pure MSE without a playlist can still be downloaded fully: the extension plays the `<video>` to the end and merges all unique chunks.
@@ -139,6 +146,11 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
 5. If still a tiny file/403 → open DevTools Console and paste back the `[VDL-NET]`/`[VDL]` logs and Downloads status, and I'll fix it.
 
 ## Dead ends (recorded)
+- **[2026-12-15 debugging round] signatureCipher solving never runs in-browser**:
+  - `tools/yt-sig.mjs` works offline (itag=18 solved, `curl --range 0-1023` → 206; spec len 104 < `s` len 105). The MAIN-world boot (`vdl-yt-solver-boot.js` + `.gl` bundles) round-trips fine in an offline vm.
+  - Three diag rounds: ① no `yt-sig-solve-start` (solve never invoked); ② with tracing `resp:true, fmt:false`; ③ after collecting all parsed responses + fallback, still `resp:true, n:1, fmt:false, fmt2:false` — i.e. **the `ytInitialPlayerResponse` the extension parses in-browser itself lacks a `signatureCipher` format** (likely a consent/stub or different-context response, not the one carrying `streamingData`). A `respInfo` diag (`sd/fmtN/cipherN/keys`, commit `5cf76a9`) is in place to confirm next round.
+  - Even so, the VID card uses an unsigned captured URL; background `fetch-range` and direct page fetch both fail with `Failed to fetch` (mitigations added: SW `credentials:"omit"` first, direct page-fetch fallback, host diag; still failing). Likely cause: unsigned googlevideo URLs are rejected / have no CORS.
+  - Bottom line: **not there yet**. Blockers are (a) reading the response that actually contains `streamingData`, and (b) unsigned URLs being undownloadable. The `refresh-yt-meta` trace and `respInfo` diag stay for the next attempt.
 - **MSE capture of the full video**: the naive "save the current buffered window" path only yields a fragment because YouTube uses a sliding buffer window; this is now worked around by: (a) driving the video through its entire timeline so every segment is appended once, and (b) deduping repeated chunks. Do not revive the buffered-window-only MSE path for YouTube.
 - **Deciphering signatureCipher (ytdl-core style)**: 2026 signatures use HMAC, markers are dead → abandoned (switched to network interception).
 - **S-ABR manifest parsing**: private Umpire binary protocol, high blind-implementation risk → abandoned (switched to network interception).
