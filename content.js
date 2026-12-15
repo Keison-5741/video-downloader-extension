@@ -373,10 +373,10 @@
     return -1;
   }
 
-  function readYtPlayerResponse() {
+  function collectYtPlayerResponses() {
+    const out = [];
     let scripts;
-    try { scripts = document.querySelectorAll("script"); } catch (e) { return null; }
-    let first = null;
+    try { scripts = document.querySelectorAll("script"); } catch (e) { return out; }
     for (const s of scripts) {
       const t = s.textContent || "";
       const idx = t.indexOf("ytInitialPlayerResponse");
@@ -389,11 +389,15 @@
       if (end === -1) continue;
       try {
         const v = JSON.parse(t.slice(start, end + 1));
-        if (v && v.videoDetails) return v;
-        if (!first && v) first = v;
+        if (v) out.push(v);
       } catch (e) {}
     }
-    return first;
+    return out;
+  }
+  function readYtPlayerResponse() {
+    const list = collectYtPlayerResponses();
+    for (const v of list) if (v.videoDetails) return v;
+    return list[0] || null;
   }
 
   function findPlayerScriptSrc() {
@@ -469,8 +473,9 @@
     if (hasSolved || ytSigState.pending || ytSigState.done) return;
     if (Date.now() - ytSigState.lastTry < 15000) return;
     try {
-      const resp = readYtPlayerResponse();
-      diag("refresh-yt-meta", { resp: !!resp });
+      const list = collectYtPlayerResponses();
+      const resp = list.find((v) => v && v.videoDetails) || list[0] || null;
+      diag("refresh-yt-meta", { resp: !!resp, n: list.length });
       if (!resp) return;
       const sd = (resp.streamingData) || {};
       let fmt = null;
@@ -478,6 +483,17 @@
         fmt = arr.find((x) => x.itag === 18 && x.signatureCipher) || (fmt || arr.find((x) => x.signatureCipher));
       }
       diag("refresh-yt-meta", { fmt: !!(fmt && fmt.signatureCipher) });
+      if (!fmt || !fmt.signatureCipher) {
+        for (const v of list) {
+          const s2 = (v && v.streamingData) || {};
+          for (const arr of [s2.formats || [], s2.adaptiveFormats || []]) {
+            const f2 = arr.find((x) => x.itag === 18 && x.signatureCipher) || arr.find((x) => x.signatureCipher);
+            if (f2 && f2.signatureCipher) { fmt = f2; break; }
+          }
+          if (fmt) break;
+        }
+        diag("refresh-yt-meta", { fmt2: !!(fmt && fmt.signatureCipher) });
+      }
       if (!fmt || !fmt.signatureCipher) return;
       ytSigState.pending = true;
       ytSigState.lastTry = Date.now();
