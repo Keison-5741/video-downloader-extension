@@ -714,3 +714,54 @@ Reload → F5 → 播 10–30 秒：
 ### 實機測試（diag #10）
 
 點 VID 卡（105MB）：expect `yt-stream-anchor-saved {bytes:105456567}`（或 picker）→ `bg-download-changed id=NNNN complete` → Downloads 裡完整 105MB mp4（ffprobe 應見 683.8 秒、avc1 high）
+
+---
+
+## 第三輪半之九（2026-12-16）：diag #10 →「105MB 沒聲音」→ 四蟲連修（v1.1.11）
+
+### diag #10（15:39、68 條）— anchor 路徑首航成功，但檔案無聲
+
+- **ladder 實證** ✅：VID 卡（itag 299）click → `yt-stream-fetched {bytes:105456567, via:"sw"}`（3.0 秒）→ **`yt-stream-anchor-saved`（38ms）** → `id=1354 complete` — 64MiB message cap 蟲正式封頂
+- **USER 回報**：「點了 VID 卡確實 105MB 的 mp4 但沒聲音」→ 根因單純：**299 是 DASH video-only**，聲音在 251（opus webm）→ 跨容器 VID＋AUD 單檔化＝v1.2.0 正題
+- 中段 9,979 字元被 compressor 截（實檔在 native-inputs）；`mse-webm-mux-ok` id 1350/1352/1353 三發正常
+
+### 離線重現（harness-first）
+
+yt-dlp `-J xOVGbs5bniI` → curl 真 googlevideo 對：**t134.mp4**（h264 360p、7,475,081 B、fMP4）＋ **t140.m4a**（aac 128k、2,497,845 B）→ `tools/mp4-mux-test.mjs`（程式化抽取 content.js 的 muxIntoSingle 區段，改檔立刻反映）
+
+### 🐛 四蟲（依發現順序）
+
+| # | 蟲 | 證據 | 修法 |
+|---|---|---|---|
+| F1 | `trackKind` 的 `/\b(mp4a\|opus\|…)\b/` 對 t140 永不匹配 | stsd 前三欄 size 低位元組常落在 `[a-z]`，吃掉 word boundary → t140 回傳 null →「why:kind」 | 去 `\b`（`/(mp4a\|opus\|ac-3\|ec-3)/`） |
+| F2 | payload 起點沒對齊 | vPay 7,474,341（多 404 B 前導 box）→ NAL 地獄 `Invalid NAL unit size` ×14、duration 567.6 | 丟棄 payload 開頭 box（vPayStart/aPayStart 錨點）→ 154.22/154.30 乾淨 |
+| F3 | **traf 內部佈局假設** | googlevideo 的 traf 資料欄**直接以 tfhd 起頭**（無 ver/flags、無自有 track_ID）；盲寫 `wr32(j+8)` 把 tfhd size 28 寫成 2 → 16 個音訊 fragment 全滅：`volumedetect n_samples: 0`、`audio:0KiB`、packets N/A | 讀 `region[j+8..11]` 偵測佈局；只在標準佈局寫 j+8；tfhd 內一律寫 +12 |
+| F4 | **fragment track_ID 改寫沒同步 trex** | F3 修好後 FFmpeg 整檔拒收：`mov.c:5278 trun track id unknown, no tfhd was found` → `Invalid data found when processing input`（RC=183）。根因：`mov_read_tfhd` 查無對應 trex → `found_tfhd=0` → 第一個 trun 就殺掉全檔 | **`rebuildMvex()`**：mvex 內掃 trex ids，缺 nid 就 clone template trex 改 ID 後 appended（+32 B；mvex 40→72、moov +32）；無 template 時合成 32B trex（stsd_id=1） |
+
+### 驗收Gate（五項全綠才算數）
+
+```
+ffprobe streams     h264,video,154.220888 / aac,audio,154.296599（零 warning）
+volumedetect        n_samples 13,608,960、mean -14.1 dB、max -0.2 dB  ← 有聲
+count_packets       video 4,622 / audio 6,645（154.3s × 43.07 aac fps ✓）
+ffmpeg null decode  RC=0 零輸出
+boxwalk             ftyp1 moov1 moof47 mdat47、moov kids mvhd/mvex(2 trex)/trak×2
+```
+
+- **harness 產出 9,972,150 B ＝ 手工 v_trex 變體 `cmp` IDENTICAL**（byte-for-byte）
+- 教訓：**ffprobe 通過 ≠ mux 正確**（第一輪「全綠」其實 audio 0 packets）→ 驗收清單永久加入 volumedetect＋count_packets
+- 新 diag：`mse-mux-trackid`、`mse-mux-trex {nid, added}`、`mse-mux-ok`
+
+### tools/ 進 repo
+
+`boxwalk.js`（box 解剖）、`mp4-mux-test.mjs`（FFmpeg 驗收 harness）、`fragchk.js`（moof seq/traf/tfhd 掃描）— 之後任何 mux 改動先跑這三件
+
+### Companion wiring（同批落地 —「沒聲音」的正題修法）
+
+- **harvest 同容器配對**：`famOf()` 依 mimeType 家族比對 — VID 299（mp4）→ AUD 挑 140（m4a aac）而非 251（webm opus）；無同容器對時 fallback 任選音訊
+- **VID 卡 click 流程**：VID fetch 成功 → 找 AUD 卡 → `fetchYtStreamBytes(audItem, signal, null)`（onProgress 三處呼叫點皆有 guard）→ **byte-level EBML 偵測**（`1a 45 df a3`，不信 mime — pool fallback 可能換過 webm 冒充 m4a）→ 同容器閘 `aWebm === vWebm` → 派遣：webm → `webmMux([b, ab2])`、mp4 → `muxIntoSingle([b, ab2], signal, kindHints)` → `muxed.raw`（兩個 muxer 都回傳 `{blob, bytes, raw}`）走 v1.1.10 ladder 存檔＋toast 加「VID＋AUD 合併」後綴
+- **失敗隔離**：companion fetch/mux 任何例外 → diag＋**fallback 存 VID 單檔**（AbortError 除外，往上拋）；新 diag `yt-stream-companion {bytes, vWebm, aWebm}` / `yt-stream-mux-ok` / `yt-stream-mux-null` / `yt-stream-mux-failed`
+
+### 實機測試（diag #11）
+
+點 VID 卡（299＋companion 140）：expect `yt-stream-companion {bytes:~2.5MB, vWebm:false, aWebm:false}` → `mse-mux-trackid {vid:1,aid:1,nid:2}` → `mse-mux-trex {nid:2,added:32}` → `mse-mux-ok` → `yt-stream-mux-ok {bytes:~108MB}` → `yt-stream-anchor-saved` → Downloads 單檔 **~108MB 有聲**（ffprobe：h264＋aac、683.8 秒）

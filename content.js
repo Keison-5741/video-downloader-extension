@@ -598,16 +598,28 @@
       const card = items.find((i) => i.ytStream && i.tag === tag);
       if (card && card.pool && card.pool.indexOf(f.url) === -1) card.pool.push(f.url);
     };
+    // v1.1.11: container-consistent pair. Diag #10: the VID card saved a
+    // perfect 105 MB itag 299 mp4 — video-only ("no sound") — because 299
+    // is DASH and the best audio (251 opus) lives in the OTHER container.
+    // The VID card muxes with its AUD companion at download time, so pick
+    // the best audio IN THE BEST VIDEO'S container (fallback: any audio).
+    const famOf = (f) => (/webm/i.test(f.mimeType || "") ? "webm" : "mp4");
+    const v0 = vids[0] || null;
+    let a0 = auds[0] || null;
+    if (v0 && auds.length) {
+      const same = auds.find((a) => famOf(a) === famOf(v0));
+      if (same) a0 = same;
+    }
     // v1.1.9: crash-proof card creation — diag #8 proved addYtStreamUrl can
     // throw (the ext TDZ) and the exception ate the yt-harvest diag, leaving
     // items=[blob] with zero visibility into the failure.
     try {
-      if (vids.length) {
-        addYtStreamUrl(vids[0].url, { meta: { itag: String(vids[0].itag || ""), mime: vids[0].mimeType || "", hasSig: true } });
+      if (v0) {
+        addYtStreamUrl(v0.url, { meta: { itag: String(v0.itag || ""), mime: v0.mimeType || "", hasSig: true } });
         vids.slice(1, 3).forEach((f) => pushSeed(f, "VID"));
       }
-      if (auds.length) {
-        addYtStreamUrl(auds[0].url, { meta: { itag: String(auds[0].itag || ""), mime: auds[0].mimeType || "", hasSig: true } });
+      if (a0) {
+        addYtStreamUrl(a0.url, { meta: { itag: String(a0.itag || ""), mime: a0.mimeType || "", hasSig: true } });
         auds.slice(1, 3).forEach((f) => pushSeed(f, "AUD"));
       }
     } catch (e) {
@@ -615,8 +627,9 @@
     }
     diag("yt-harvest", { src, plain: plain.length, vids: vids.length, auds: auds.length,
       vid: currentYtVideoKey() || "(none)",
-      vidItag: vids.length ? String(vids[0].itag || "") : "", audItag: auds.length ? String(auds[0].itag || "") : "",
-      vidMime: vids.length ? (vids[0].mimeType || "") : "", audMime: auds.length ? (auds[0].mimeType || "") : "" });
+      vidItag: v0 ? String(v0.itag || "") : "", audItag: a0 ? String(a0.itag || "") : "",
+      vidMime: v0 ? (v0.mimeType || "") : "", audMime: a0 ? (a0.mimeType || "") : "",
+      fam: v0 ? famOf(v0) : "" });
     return plain.length;
   }
 
@@ -1615,8 +1628,11 @@
     let foundVideo = false, foundAudio = false;
     const s = bytes.subarray(moov.start, moov.start + moov.size);
     const text = new TextDecoder("latin1").decode(s.slice(0, 200000));
-    if (/\b(avc1|avc3|hev1|hvc1|vp09|vp9|av01)\b/.test(text)) foundVideo = true;
-    if (/\b(mp4a|opus|ac-3|ec-3)\b/.test(text)) foundAudio = true;
+    // v1.1.11: no \b — the byte before a stsd fourcc is often a size
+    // low-byte landing in [a-z], which kills the word boundary (harness:
+    // t140's mp4a never matched -> trackKind null, saved only by hints).
+    if (/(avc1|avc3|hev1|hvc1|vp09|vp9|av01)/.test(text)) foundVideo = true;
+    if (/(mp4a|opus|ac-3|ec-3)/.test(text)) foundAudio = true;
     diag("mse-track-kind", { moof: !!moof, video: foundVideo, audio: foundAudio, bytes: bytes.length });
     if (foundVideo && !foundAudio) return "video";
     if (foundAudio && !foundVideo) return "audio";
@@ -1696,20 +1712,215 @@
       return parts;
     }
     const vmh = headerBytes(vb, vMoov);
-    const combinedMoov = box("moov", ...vmh, vt, at);
     const vFtyp = findBox(vb, "ftyp");
     const ftyp = vFtyp ? vb.subarray(vFtyp.start, vFtyp.start + vFtyp.size) : new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 2, 0, 105, 115, 111, 109, 105, 115, 111, 54]);
-    function fragmentsAfterMoov(b, moov) {
-      return b.subarray(moov.start + moov.size);
+    // v1.1.11: progressive-MP4 repair. The MSE path fed FRAGMENTED tracks
+    // (trun offsets are moof-relative, so naive concat held up), but the
+    // ytStream path feeds PROGRESSIVE googlevideo files whose stco/co64
+    // chunk offsets are ABSOLUTE positions — after the merge every one is
+    // stale. Rewrite them by their payload delta, and de-collide the audio
+    // track_ID (two standalone files each number their only trak 1).
+    const vPayStart = vMoov.start + vMoov.size;
+    const aPayStart = aMoov.start + aMoov.size;
+    // v1.1.11: sidx is segment-index metadata; two of them (one per
+    // source) are meaningless — and contradictory — in a merged file.
+    // Both googlevideo sources start with sidx right after moov.
+    const vPayD = dropLeadSidx(vb.subarray(vPayStart));
+    const aPayD = dropLeadSidx(ab.subarray(aPayStart));
+    const vPayLen = vPayD.length;
+    let cSize = 8;
+    vmh.forEach((q) => { cSize += q.length; });
+    cSize += vt.length + at.length;
+    const vNewPay = ftyp.length + cSize;
+    const aNewPay = vNewPay + vPayLen;
+    function dropLeadSidx(x) {
+      if (x.length >= 8) {
+        const sz = ((x[0] << 24) | (x[1] << 16) | (x[2] << 8) | x[3]) >>> 0;
+        const tp = String.fromCharCode(x[4], x[5], x[6], x[7]);
+        if (tp === "sidx" && sz >= 8 && sz <= x.length) return x.subarray(sz);
+      }
+      return x;
     }
+    function boxAt(x, i) {
+      const sz = ((x[i] << 24) | (x[i + 1] << 16) | (x[i + 2] << 8) | x[i + 3]) >>> 0;
+      const tp = String.fromCharCode(x[i + 4], x[i + 5], x[i + 6], x[i + 7]);
+      return { sz: sz, tp: tp };
+    }
+    function countMoofs(x) {
+      let n = 0, i = 0;
+      while (i + 8 <= x.length) {
+        const c = boxAt(x, i);
+        if (c.sz < 8 || i + c.sz > x.length) break;
+        if (c.tp === "moof") n++;
+        i += c.sz;
+      }
+      return n;
+    }
+    function rewriteFragRun(region, newId, seqStart) {
+      // moof > { mfhd (seq), traf > { tfhd (track_ID), trun... } }.
+      // newId <= 0: only the seq numbers are rewritten.
+      let i = 0, seq = seqStart;
+      const wr32 = (q, v) => { region[q] = (v >>> 24) & 255; region[q + 1] = (v >>> 16) & 255; region[q + 2] = (v >>> 8) & 255; region[q + 3] = v & 255; };
+      while (i + 8 <= region.length) {
+        const c = boxAt(region, i);
+        if (c.sz < 8 || i + c.sz > region.length) break;
+        if (c.tp === "moof") {
+          let j = i + 8;
+          const end = i + c.sz;
+          while (j + 8 <= end) {
+            const g = boxAt(region, j);
+            if (g.sz < 8 || j + g.sz > end) break;
+            if (g.tp === "mfhd") {
+              const ver = region[j + 8];
+              const q = j + 12;
+              if (ver === 1) {
+                let nv = BigInt(seq);
+                for (let k = 7; k >= 0; k--) { region[q + k] = Number(nv & 255n); nv >>= 8n; }
+              } else wr32(q, seq);
+            } else if (g.tp === "traf") {
+              // traf data layout (hexdump-verified 2026-12): googlevideo
+              // starts child boxes immediately after the fourcc — NO
+              // ver/flags, NO track_ID; the standard layout is
+              // [ver/flags 4][track_ID 4][boxes]. Blindly writing track_ID
+              // at +8 clobbered tfhd's size (28 -> 2) and zeroed every
+              // audio fragment (0 packets, silent file).
+              const dv = ((region[j + 8] << 24) | (region[j + 9] << 16) | (region[j + 10] << 8) | region[j + 11]) >>> 0;
+              let k2 = j + 8;
+              if (dv === 0) { if (newId > 0) wr32(j + 12, newId); k2 = j + 16; }
+              const e2 = j + g.sz;
+              while (k2 + 8 <= e2) {
+                const h = boxAt(region, k2);
+                if (h.sz < 8 || k2 + h.sz > e2) break;
+                if (h.tp === "tfhd" && newId > 0) wr32(k2 + 12, newId); // tfhd v0 track_ID
+                k2 += h.sz;
+              }
+            }
+            j += g.sz;
+          }
+          seq++;
+        }
+        i += c.sz;
+      }
+    }
+    function fixChunkOffsets(trakB, delta) {
+      const walk = (bb, base, end) => {
+        let i = base;
+        while (i + 8 <= end) {
+          const sz = ((bb[i] << 24) | (bb[i + 1] << 16) | (bb[i + 2] << 8) | bb[i + 3]) >>> 0;
+          if (sz < 8 || i + sz > end) break;
+          const tp = String.fromCharCode(bb[i + 4], bb[i + 5], bb[i + 6], bb[i + 7]);
+          if (tp === "stco" || tp === "co64") {
+            const n = ((bb[i + 8] << 24) | (bb[i + 9] << 16) | (bb[i + 10] << 8) | bb[i + 11]) >>> 0;
+            const es = tp === "stco" ? 4 : 8;
+            for (let k = 0; k < n; k++) {
+              const q = i + 12 + k * es;
+              if (q + es > i + sz) break;
+              if (es === 4) {
+                const nv = ((((bb[q] << 24) | (bb[q + 1] << 16) | (bb[q + 2] << 8) | bb[q + 3]) >>> 0) + delta) >>> 0;
+                bb[q] = (nv >>> 24) & 255; bb[q + 1] = (nv >>> 16) & 255; bb[q + 2] = (nv >>> 8) & 255; bb[q + 3] = nv & 255;
+              } else {
+                let nv = 0n;
+                for (let j = 0; j < 8; j++) nv = (nv << 8n) | BigInt(bb[q + j]);
+                nv += BigInt(delta);
+                for (let j = 7; j >= 0; j--) { bb[q + j] = Number(nv & 255n); nv >>= 8n; }
+              }
+            }
+          } else if (tp === "trak" || tp === "mdia" || tp === "minf" || tp === "stbl" || tp === "edts") {
+            walk(bb, i + 8, i + sz);
+          }
+          i += sz;
+        }
+      };
+      walk(trakB, 0, trakB.length);
+    }
+    function tkhdIdPos(trakB) {
+      const t = findBoxPos(trakB, "tkhd");
+      if (!t) return -1;
+      const ver = trakB[t.start + 8];
+      return t.start + 8 + 4 + (ver === 1 ? 16 : 8); // ver/flags + creation(+modification)
+    }
+    const vt2 = vt.slice(), at2 = at.slice();
+    fixChunkOffsets(vt2, vNewPay - vPayStart);
+    fixChunkOffsets(at2, aNewPay - aPayStart);
+    const vtp = tkhdIdPos(vt2), atp = tkhdIdPos(at2);
+    let audFragId = -1;
+    if (vtp > 0 && atp > 0) {
+      const rd = (bb, q) => ((bb[q] << 24) | (bb[q + 1] << 16) | (bb[q + 2] << 8) | bb[q + 3]) >>> 0;
+      const vid = rd(vt2, vtp), aid = rd(at2, atp);
+      audFragId = aid;
+      if (vid === aid) {
+        const nid = (vid + 1) >>> 0;
+        at2[atp] = (nid >>> 24) & 255; at2[atp + 1] = (nid >>> 16) & 255; at2[atp + 2] = (nid >>> 8) & 255; at2[atp + 3] = nid & 255;
+        diag("mse-mux-trackid", { vid, aid, nid });
+        audFragId = nid;
+      }
+    }
+    // v1.2.0: trex rebuild for the merged moov. FFmpeg's mov_read_tfhd
+    // (mov.c:5278) requires an mvex/trex entry for EVERY fragment
+    // track_ID — a tfhd with no matching trex leaves found_tfhd=0 and
+    // the first trun kills the whole file ("trun track id unknown, no
+    // tfhd was found" -> "Invalid data found when processing input").
+    // The cloned mvex carries only the video id's trex; audio fragments
+    // remapped to nid die on it. Append a trex for nid.
+    // (harness 2026-12, v_trex variant: ffprobe clean both streams
+    // 154.2s, volumedetect n_samples 13.6M mean -14.1dB, null-decode RC=0.)
+    function rebuildMvex(parts, nid) {
+      if (!(nid > 0)) return 0;
+      for (let pi = 0; pi < parts.length; pi++) {
+        const p = parts[pi];
+        if (p.length < 8 || String.fromCharCode(p[4], p[5], p[6], p[7]) !== "mvex") continue;
+        let i = 8;
+        let tmpl = null;
+        let has = false;
+        while (i + 8 <= p.length) {
+          const sz = ((p[i] << 24) | (p[i + 1] << 16) | (p[i + 2] << 8) | p[i + 3]) >>> 0;
+          if (sz < 8 || i + sz > p.length) break;
+          if (String.fromCharCode(p[i + 4], p[i + 5], p[i + 6], p[i + 7]) === "trex") {
+            const tid = ((p[i + 12] << 24) | (p[i + 13] << 16) | (p[i + 14] << 8) | p[i + 15]) >>> 0;
+            if (tid === nid) has = true;
+            if (!tmpl) tmpl = p.slice(i, i + sz);
+          }
+          i += sz;
+        }
+        if (has) return 0;
+        if (!tmpl) {
+          tmpl = new Uint8Array(32);
+          tmpl[3] = 32;
+          tmpl[4] = 116; tmpl[5] = 114; tmpl[6] = 101; tmpl[7] = 120; // "trex"
+          tmpl[19] = 1; // default sample-description index (stsd_id=1)
+        }
+        const t2 = Uint8Array.from(tmpl);
+        t2[12] = (nid >>> 24) & 255; t2[13] = (nid >>> 16) & 255; t2[14] = (nid >>> 8) & 255; t2[15] = nid & 255;
+        const nv = new Uint8Array(p.length + t2.length);
+        nv.set(p, 0);
+        nv.set(t2, p.length);
+        nv[0] = (nv.length >>> 24) & 255; nv[1] = (nv.length >>> 16) & 255; nv[2] = (nv.length >>> 8) & 255; nv[3] = nv.length & 255;
+        parts[pi] = nv;
+        diag("mse-mux-trex", { nid: nid, added: t2.length });
+        return t2.length;
+      }
+      return 0;
+    }
+    rebuildMvex(vmh, audFragId);
+    const combinedMoov = box("moov", ...vmh, vt2, at2);
+    // v1.1.11: fragmented-MP4 repair (harness 2026-12: googlevideo DASH
+    // files are fMP4 — sidx + moof/mdat pairs, no stco at all; the stco
+    // rewrite above is a no-op here but keeps progressive sources safe).
+    // Two defects in the naive concat: (1) audio fragments' traf/tfhd
+    // still say track_ID 1 while the merged moov renumbered the audio
+    // trak to 2 -> every audio fragment lands on the VIDEO track (harness:
+    // 16 NAL errors, duration 567s); (2) both files number mfhd from 1 ->
+    // seq goes backwards at the join. sidx already dropped above.
+    rewriteFragRun(aPayD, audFragId, countMoofs(vPayD) + 1);
     const frags = [];
-    frags.push(ftyp, combinedMoov, fragmentsAfterMoov(vb, vMoov), fragmentsAfterMoov(ab, aMoov));
+    frags.push(ftyp, combinedMoov, vPayD, aPayD);
     let total = 0;
     frags.forEach((f) => { total += f.length; });
     const out = new Uint8Array(total);
     let o = 0;
     for (const f of frags) { throwIfAborted(signal); out.set(f, o); o += f.length; }
-    return { blob: new Blob([out], { type: "video/mp4" }), bytes: total };
+    diag("mse-mux-ok", { bytes: total, vPay: vPayLen, aPay: ab.length - aPayStart });
+    return { blob: new Blob([out], { type: "video/mp4" }), bytes: total, raw: out };
   }
 
   // ── v1.1.8: WebM (EBML) mux ─────────────────────────────────────────────
@@ -1988,7 +2199,7 @@
     const out = webmConcat(parts);
     diag("mse-webm-mux-ok", { bytes: out.length, clusters: clusters.length, bufs: tracks.length });
     throwIfAborted(signal);
-    return { blob: new Blob([out], { type: "video/webm" }), bytes: out.length };
+    return { blob: new Blob([out], { type: "video/webm" }), bytes: out.length, raw: out };
   }
 
   async function downloadMse(item, signal, onProgress) {
@@ -2326,6 +2537,37 @@
         const file = buildFilename(item, ext);
         diag("yt-stream-downloaded", { bytes: b.length, via: r.via, ext, file });
         setProgress(item, 100, "下載中 100%");
+        // v1.1.11: the VID card IS the download. Diag #10: its 105 MB itag
+        // 299 mp4 saved perfectly — video-only, "no sound" — because 299
+        // is DASH and the sound lives on the AUD card. When an AUD
+        // companion's BYTES speak the same container (byte-level EBML
+        // check: a pool fallback can swap webm in for m4a), fetch it too
+        // and mux both into one file; any failure falls back to video-only.
+        let muxed = null;
+        if (item.tag === "VID") {
+          const audItem = items.find((i) => i.ytStream && i.tag === "AUD" && i !== item);
+          if (audItem) {
+            try {
+              setProgress(item, 99, "下載中 99%（抓 AUD 合併）");
+              const ar = await fetchYtStreamBytes(audItem, ac.signal, null);
+              const ab2 = ar.bytes;
+              const isWebmB = (x) => x && x.length > 3 && x[0] === 0x1a && x[1] === 0x45 && x[2] === 0xdf && x[3] === 0xa3;
+              const vWebm = isWebmB(b), aWebm = isWebmB(ab2);
+              diag("yt-stream-companion", { bytes: ab2 ? ab2.length : 0, vWebm, aWebm });
+              if (ab2 && ab2.length > 1024 && aWebm === vWebm) {
+                muxed = vWebm ? webmMux([b, ab2], ac.signal) : muxIntoSingle([b, ab2], ac.signal, [item.mime || "", audItem.mime || ""]);
+                if (muxed) diag("yt-stream-mux-ok", { bytes: muxed.bytes, v: b.length, a: ab2.length, ext });
+                else diag("yt-stream-mux-null", { v: b.length, a: ab2.length, ext });
+              }
+            } catch (e) {
+              if (e.name === "AbortError") throw e;
+              diag("yt-stream-mux-failed", { error: String((e && e.message) || e) });
+            }
+          }
+        }
+        const body = muxed ? muxed.raw : b;
+        const muxTag = muxed ? "，VID＋AUD 合併" : "";
+        setProgress(item, 100, "下載中 100%");
         // v1.1.10 handoff ladder. Diag #9: itag 299 = 105 MB -> 140 MB base64
         // data URL blew runtime.sendMessage's 64 MiB cap (TypeError at the
         // vdl:download-url hop), and the FSA path can't rescue it because
@@ -2338,29 +2580,29 @@
         const dMime = /^(video|audio)\/[a-z0-9.+-]+/i.test(item.mime || "") ? item.mime.split(";")[0].trim()
           : ext === "webm" ? "video/webm" : ext === "m4a" ? "audio/mp4" : "video/mp4";
         const BIG = 45 * 1048576;
-        if (b.length > BIG && window.showSaveFilePicker) {
+        if (body.length > BIG && window.showSaveFilePicker) {
           try {
             const fh = await window.showSaveFilePicker({ suggestedName: file });
             const w = await fh.createWritable();
-            await w.write(b);
+            await w.write(body);
             await w.close();
-            diag("yt-stream-picker-saved", { bytes: b.length, file });
-            toast("已存 " + file + "（" + (b.length / 1048576).toFixed(1) + " MB）");
+            diag("yt-stream-picker-saved", { bytes: body.length, file });
+            toast("已存 " + file + "（" + (body.length / 1048576).toFixed(1) + " MB" + muxTag + "）");
             return;
           } catch (e) {
             diag("yt-stream-picker-failed", { error: String(e && e.message || e) });
           }
         }
-        if (b.length > BIG) {
-          saveBlob(new Blob([b], { type: dMime }), file);
-          diag("yt-stream-anchor-saved", { bytes: b.length, file, mime: dMime });
-          toast("已開始下載 " + file + "（" + (b.length / 1048576).toFixed(1) + " MB）");
+        if (body.length > BIG) {
+          saveBlob(new Blob([body], { type: dMime }), file);
+          diag("yt-stream-anchor-saved", { bytes: body.length, file, mime: dMime });
+          toast("已開始下載 " + file + "（" + (body.length / 1048576).toFixed(1) + " MB" + muxTag + "）");
           return;
         }
         // base64 data URL handoff — chrome.downloads handles the rest.
         let bin = "";
         const CH = 8192;
-        for (let i = 0; i < b.length; i += CH) bin += String.fromCharCode.apply(null, b.subarray(i, i + CH));
+        for (let i = 0; i < body.length; i += CH) bin += String.fromCharCode.apply(null, body.subarray(i, i + CH));
         const dataUrl = "data:" + dMime + ";base64," + btoa(bin);
         const rr = await sendBg({
           type: "vdl:download-url",
@@ -2370,7 +2612,7 @@
           saveAs: settings.saveAs
         });
         diag("yt-stream-bg-result", { ok: rr && rr.ok, id: rr && rr.id, error: rr && rr.error });
-        if (rr && rr.ok) toast("已開始下載 " + file + "（" + (b.length / 1048576).toFixed(1) + " MB，背景下載中）");
+        if (rr && rr.ok) toast("已開始下載 " + file + "（" + (body.length / 1048576).toFixed(1) + " MB" + muxTag + "，背景下載中）");
         else throw new Error((rr && rr.error) || "未知錯誤");
       }).catch(async (e) => {
         if (e.name === "AbortError") {
