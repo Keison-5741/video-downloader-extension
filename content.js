@@ -598,13 +598,20 @@
       const card = items.find((i) => i.ytStream && i.tag === tag);
       if (card && card.pool && card.pool.indexOf(f.url) === -1) card.pool.push(f.url);
     };
-    if (vids.length) {
-      addYtStreamUrl(vids[0].url, { meta: { itag: String(vids[0].itag || ""), mime: vids[0].mimeType || "", hasSig: true } });
-      vids.slice(1, 3).forEach((f) => pushSeed(f, "VID"));
-    }
-    if (auds.length) {
-      addYtStreamUrl(auds[0].url, { meta: { itag: String(auds[0].itag || ""), mime: auds[0].mimeType || "", hasSig: true } });
-      auds.slice(1, 3).forEach((f) => pushSeed(f, "AUD"));
+    // v1.1.9: crash-proof card creation — diag #8 proved addYtStreamUrl can
+    // throw (the ext TDZ) and the exception ate the yt-harvest diag, leaving
+    // items=[blob] with zero visibility into the failure.
+    try {
+      if (vids.length) {
+        addYtStreamUrl(vids[0].url, { meta: { itag: String(vids[0].itag || ""), mime: vids[0].mimeType || "", hasSig: true } });
+        vids.slice(1, 3).forEach((f) => pushSeed(f, "VID"));
+      }
+      if (auds.length) {
+        addYtStreamUrl(auds[0].url, { meta: { itag: String(auds[0].itag || ""), mime: auds[0].mimeType || "", hasSig: true } });
+        auds.slice(1, 3).forEach((f) => pushSeed(f, "AUD"));
+      }
+    } catch (e) {
+      diag("yt-harvest-failed", { src, error: String((e && e.message) || e) });
     }
     diag("yt-harvest", { src, plain: plain.length, vids: vids.length, auds: auds.length,
       vid: currentYtVideoKey() || "(none)",
@@ -838,6 +845,12 @@
     ytStreamSeen.set(fullUrl, id);
     const qs = fullUrl.slice(fullUrl.indexOf("?") + 1);
     const pv = (k2) => { const m2 = qs.match(new RegExp("[?&]" + k2 + "=([^&]*)")); return m2 ? m2[1].slice(0, 90) : ""; };
+    // v1.1.9: ext moved ABOVE the capture diag — v1.1.5's T6 patch added
+    // `ext` to the diag while `const ext` sat nine lines below it, so every
+    // addYtStreamUrl call threw ReferenceError (TDZ) and killed all ytStream
+    // card creation (diag #5+ showed items=[blob] forever; yt-stream-capture
+    // never once fired; git blame: diag line 31629f6 vs const a36f32f).
+    const ext = kind === "webm" ? "webm" : (tag === "AUD" ? "m4a" : "mp4");
     diag("yt-stream-capture", {
       url: redactUrl(fullUrl), itag, tag, hasSig, mime: mime.slice(0, 24), kind, ext,
       session: (meta.session || ytLastSession) ? "Y" : "N",
@@ -848,7 +861,6 @@
       c: pv("c"), met: pv("met"), mv: pv("mv")
     });
     const title = ytMeta.title || document.title || "YouTube";
-    const ext = kind === "webm" ? "webm" : (tag === "AUD" ? "m4a" : "mp4");
     const existing = items.find((i) => i.id === id);
     if (existing) {
       existing.url = fullUrl;
@@ -1926,22 +1938,27 @@
     }
   }
   function webmMux(tracks, signal) {
-    if (!tracks || tracks.length !== 2) return null;
-    let aBuf = null, vBuf = null, aR = null, vR = null;
-    for (let t = 0; t < 2; t++) {
+    // v1.1.9: accepts ANY number of tracks. Diag #8 attempt 1 showed four
+    // SourceBuffers (2 audio + 2 video) on one watch page; the old length===2
+    // gate skipped the mux entirely and dumped four files. Same-kind buffers
+    // are grouped; their clusters merge and sort by timecode globally.
+    if (!tracks || tracks.length < 2) { diag("mse-webm-mux-null", { why: "tracks", n: tracks ? tracks.length : 0 }); return null; }
+    const aG = [], vG = [];
+    for (let t = 0; t < tracks.length; t++) {
       const r = webmParse(tracks[t]);
       if (!r) continue;
       let kind = r.trackEntries.length ? webmTeKind(tracks[t], r.trackEntries[0]) : null;
       if (!kind) { try { kind = trackKind(tracks[t]); } catch (e) {} }
-      if (kind === "audio" && !aBuf) { aBuf = tracks[t]; aR = r; }
-      else if (kind === "video" && !vBuf) { vBuf = tracks[t]; vR = r; }
+      if (kind === "audio") aG.push({ buf: tracks[t], r: r });
+      else if (kind === "video") vG.push({ buf: tracks[t], r: r });
     }
-    if (!aBuf || !vBuf) { diag("mse-webm-mux-null", { why: "kind" }); return null; }
-    if (!aR.info || !vR.info) { diag("mse-webm-mux-null", { why: "info" }); return null; }
-    if (!aR.trackEntries.length || !vR.trackEntries.length) { diag("mse-webm-mux-null", { why: "te" }); return null; }
+    if (!aG.length || !vG.length) { diag("mse-webm-mux-null", { why: "kind", a: aG.length, v: vG.length }); return null; }
+    const a0 = aG[0], v0 = vG[0];
+    if (!a0.r.info || !v0.r.info) { diag("mse-webm-mux-null", { why: "info" }); return null; }
+    if (!a0.r.trackEntries.length || !v0.r.trackEntries.length) { diag("mse-webm-mux-null", { why: "te" }); return null; }
     throwIfAborted(signal);
-    const teA = webmPatchTe(aBuf, aR.trackEntries[0], 1);
-    const teV = webmPatchTe(vBuf, vR.trackEntries[0], 2);
+    const teA = webmPatchTe(a0.buf, a0.r.trackEntries[0], 1);
+    const teV = webmPatchTe(v0.buf, v0.r.trackEntries[0], 2);
     const tracksContent = webmConcat([teA, teV]);
     const tracksEl = webmConcat([
       new Uint8Array([0x16, 0x54, 0xae, 0x6b]),
@@ -1949,25 +1966,27 @@
       tracksContent,
     ]);
     const clusters = [];
-    for (let i = 0; i < aR.clusters.length; i++) if (!aR.clusters[i].trunc) clusters.push(["a", aR.clusters[i]]);
-    for (let i = 0; i < vR.clusters.length; i++) if (!vR.clusters[i].trunc) clusters.push(["v", vR.clusters[i]]);
+    for (let g = 0; g < aG.length; g++) for (let i = 0; i < aG[g].r.clusters.length; i++) {
+      if (!aG[g].r.clusters[i].trunc) clusters.push([aG[g].buf, aG[g].r.clusters[i], 1]);
+    }
+    for (let g = 0; g < vG.length; g++) for (let i = 0; i < vG[g].r.clusters.length; i++) {
+      if (!vG[g].r.clusters[i].trunc) clusters.push([vG[g].buf, vG[g].r.clusters[i], 2]);
+    }
     clusters.sort(function (x, y) { return (x[1].tc || 0) - (y[1].tc || 0); });
     const parts = [
-      aBuf.slice(0, aR.headerLen),
+      a0.buf.slice(0, a0.r.headerLen),
       new Uint8Array([0x18, 0x53, 0x80, 0x67, 1, 255, 255, 255, 255, 255, 255, 255]),
-      aBuf.slice(aR.info.rawStart, aR.info.ce),
+      a0.buf.slice(a0.r.info.rawStart, a0.r.info.ce),
       tracksEl,
     ];
     for (let i = 0; i < clusters.length; i++) {
-      const src = clusters[i][0];
-      const c = clusters[i][1];
-      const b = src === "a" ? aBuf : vBuf;
+      const b = clusters[i][0], c = clusters[i][1];
       const content = b.slice(c.cs, c.ce);
-      webmRewriteBlocks(content, src === "a" ? 1 : 2);
+      webmRewriteBlocks(content, clusters[i][2]);
       parts.push(b.slice(c.rawStart, c.cs), content);
     }
     const out = webmConcat(parts);
-    diag("mse-webm-mux-ok", { bytes: out.length, clusters: clusters.length });
+    diag("mse-webm-mux-ok", { bytes: out.length, clusters: clusters.length, bufs: tracks.length });
     throwIfAborted(signal);
     return { blob: new Blob([out], { type: "video/webm" }), bytes: out.length };
   }
@@ -2003,15 +2022,16 @@
     // Try to mux video+audio into a single file; fall back to separate tracks.
     let muxed = null;
     let muxLabel = "fMP4";
-    if (tracks.length === 2) {
-      // v1.1.8: WebM+WebM goes first — diag #7 handed two EBML tracks and the
+    if (tracks.length >= 2) {
+      // v1.1.8: WebM goes first — diag #7 handed two EBML tracks and the
       // MP4-only mux died on why:"moov". webmMux rebuilds the container.
+      // v1.1.9: >= 2 — diag #8 attempt 1 had FOUR buffers (2 audio + 2 video
+      // SourceBuffers); tracks.length === 2 skipped the mux and dumped 4 files.
       const isWebmBuf = (ab) => ab.length > 3 && ab[0] === 0x1a && ab[1] === 0x45 && ab[2] === 0xdf && ab[3] === 0xa3;
-      if (isWebmBuf(tracks[0]) && isWebmBuf(tracks[1])) {
+      if (tracks.every(isWebmBuf)) {
         try { muxed = webmMux(tracks, signal); } catch (e) { diag("mse-webm-mux-failed", { error: e.message }); muxed = null; }
         if (muxed) muxLabel = "WebM";
-      }
-      if (!muxed) {
+      } else if (tracks.length === 2) {
         try { muxed = muxIntoSingle(tracks, signal, hints); } catch (e) { diag("mse-mux-failed", { error: e.message }); muxed = null; }
       }
     }

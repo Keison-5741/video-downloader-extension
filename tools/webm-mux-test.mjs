@@ -233,22 +233,27 @@ function webmRewriteBlocks(content, newTrack) {
   }
 }
 function webmMux(tracks, signal) {
-  if (!tracks || tracks.length !== 2) return null;
-  let aBuf = null, vBuf = null, aR = null, vR = null;
-  for (let t = 0; t < 2; t++) {
+  // v1.1.9: accepts ANY number of tracks. Diag #8 attempt 1 showed four
+  // SourceBuffers (2 audio + 2 video) on one watch page; the old length===2
+  // gate skipped the mux entirely and dumped four files. Same-kind buffers
+  // are grouped; their clusters merge and sort by timecode globally.
+  if (!tracks || tracks.length < 2) { diag("mse-webm-mux-null", { why: "tracks", n: tracks ? tracks.length : 0 }); return null; }
+  const aG = [], vG = [];
+  for (let t = 0; t < tracks.length; t++) {
     const r = webmParse(tracks[t]);
     if (!r) continue;
     let kind = r.trackEntries.length ? webmTeKind(tracks[t], r.trackEntries[0]) : null;
     if (!kind) { try { kind = trackKind(tracks[t]); } catch (e) {} }
-    if (kind === "audio" && !aBuf) { aBuf = tracks[t]; aR = r; }
-    else if (kind === "video" && !vBuf) { vBuf = tracks[t]; vR = r; }
+    if (kind === "audio") aG.push({ buf: tracks[t], r: r });
+    else if (kind === "video") vG.push({ buf: tracks[t], r: r });
   }
-  if (!aBuf || !vBuf) { diag("mse-webm-mux-null", { why: "kind" }); return null; }
-  if (!aR.info || !vR.info) { diag("mse-webm-mux-null", { why: "info" }); return null; }
-  if (!aR.trackEntries.length || !vR.trackEntries.length) { diag("mse-webm-mux-null", { why: "te" }); return null; }
+  if (!aG.length || !vG.length) { diag("mse-webm-mux-null", { why: "kind", a: aG.length, v: vG.length }); return null; }
+  const a0 = aG[0], v0 = vG[0];
+  if (!a0.r.info || !v0.r.info) { diag("mse-webm-mux-null", { why: "info" }); return null; }
+  if (!a0.r.trackEntries.length || !v0.r.trackEntries.length) { diag("mse-webm-mux-null", { why: "te" }); return null; }
   throwIfAborted(signal);
-  const teA = webmPatchTe(aBuf, aR.trackEntries[0], 1);
-  const teV = webmPatchTe(vBuf, vR.trackEntries[0], 2);
+  const teA = webmPatchTe(a0.buf, a0.r.trackEntries[0], 1);
+  const teV = webmPatchTe(v0.buf, v0.r.trackEntries[0], 2);
   const tracksContent = webmConcat([teA, teV]);
   const tracksEl = webmConcat([
     new Uint8Array([0x16, 0x54, 0xae, 0x6b]),
@@ -256,25 +261,27 @@ function webmMux(tracks, signal) {
     tracksContent,
   ]);
   const clusters = [];
-  for (let i = 0; i < aR.clusters.length; i++) if (!aR.clusters[i].trunc) clusters.push(["a", aR.clusters[i]]);
-  for (let i = 0; i < vR.clusters.length; i++) if (!vR.clusters[i].trunc) clusters.push(["v", vR.clusters[i]]);
+  for (let g = 0; g < aG.length; g++) for (let i = 0; i < aG[g].r.clusters.length; i++) {
+    if (!aG[g].r.clusters[i].trunc) clusters.push([aG[g].buf, aG[g].r.clusters[i], 1]);
+  }
+  for (let g = 0; g < vG.length; g++) for (let i = 0; i < vG[g].r.clusters.length; i++) {
+    if (!vG[g].r.clusters[i].trunc) clusters.push([vG[g].buf, vG[g].r.clusters[i], 2]);
+  }
   clusters.sort(function (x, y) { return (x[1].tc || 0) - (y[1].tc || 0); });
   const parts = [
-    aBuf.slice(0, aR.headerLen),
+    a0.buf.slice(0, a0.r.headerLen),
     new Uint8Array([0x18, 0x53, 0x80, 0x67, 1, 255, 255, 255, 255, 255, 255, 255]),
-    aBuf.slice(aR.info.rawStart, aR.info.ce),
+    a0.buf.slice(a0.r.info.rawStart, a0.r.info.ce),
     tracksEl,
   ];
   for (let i = 0; i < clusters.length; i++) {
-    const src = clusters[i][0];
-    const c = clusters[i][1];
-    const b = src === "a" ? aBuf : vBuf;
+    const b = clusters[i][0], c = clusters[i][1];
     const content = b.slice(c.cs, c.ce);
-    webmRewriteBlocks(content, src === "a" ? 1 : 2);
+    webmRewriteBlocks(content, clusters[i][2]);
     parts.push(b.slice(c.rawStart, c.cs), content);
   }
   const out = webmConcat(parts);
-  diag("mse-webm-mux-ok", { bytes: out.length, clusters: clusters.length });
+  diag("mse-webm-mux-ok", { bytes: out.length, clusters: clusters.length, bufs: tracks.length });
   throwIfAborted(signal);
   return { blob: new Blob([out], { type: "video/webm" }), bytes: out.length };
 }
@@ -291,7 +298,22 @@ if (!out) {
 }
 const buf = Buffer.from(await out.blob.arrayBuffer());
 writeFileSync(S + "/merged-js.webm", buf);
-console.log("bytes:", out.bytes);
+console.log("2-track bytes:", out.bytes);
 console.log("diags:", DIAGS.join(" | "));
 const r = webmParse(new Uint8Array(buf));
 console.log("parse-back: hdr", r.headerLen, "clusters", r.clusters.length, "TEs", r.trackEntries.length, "info", !!r.info);
+
+// v1.1.9 N-track regression: 2 audio buffers + 1 video (diag #8 attempt-1 shape)
+DIAGS.length = 0;
+const outN = webmMux([a, a, v], null);
+if (!outN) {
+  console.log("N-MUX NULL");
+  DIAGS.forEach((d) => console.log("  ", d));
+  process.exit(1);
+}
+const bufN = Buffer.from(await outN.blob.arrayBuffer());
+writeFileSync(S + "/merged-js-n.webm", bufN);
+console.log("N-track bytes:", outN.bytes);
+console.log("N-diags:", DIAGS.join(" | "));
+const rN = webmParse(new Uint8Array(bufN));
+console.log("N parse-back: hdr", rN.headerLen, "clusters", rN.clusters.length, "TEs", rN.trackEntries.length, "info", !!rN.info);

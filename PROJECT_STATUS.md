@@ -620,3 +620,57 @@ Reload 外掛 → F5 → 播 10–30 秒 → 按 blob 卡 → Expect 單一檔 `
 - diag `mse-webm-mux-ok {bytes, clusters}`
 - 失敗路徑：`mse-webm-mux-null {why}`／`mse-webm-mux-failed {error}` → 掉回兩檔
 - 混合容器（WebM＋MP4）仍是兩檔（webmMux 只吃雙 WebM；MP4 mux 路徑不動）
+
+---
+
+## 第三輪半之七（2026-12-15）：diag #8 → webmMux 實機首航＋TDZ 大蟲（v1.1.9）
+
+### diag #8（15:20、24 條、v1.1.8 已載入）— 兩次下載
+
+**Attempt 1（15:20:25）— 4 buffers**：
+
+- 41MB、appends 1629、forensics 四軌全 EBML：audio 1,086,589＋video 16,892,958＋audio 871,215＋video 22,278,233
+- `tracks.length === 2` 不成立 → **mux 區塊整個跳過（零 diag）** → fallback 存 4 檔 → id 1345-1348 全 USER_CANCELED
+
+**Attempt 2（15:20:46）— 🎉 webmMux 實機首航成功**：
+
+- 2 buffers（audio 567,860＋video 11,774,840）→ **`mse-webm-mux-ok {bytes:11,741,045, clusters:7}`** → 單一檔 `.webm`
+- id 1349（使用者砍掉是要寄 diag）
+
+**中間（15:20:43）— yt 全鏈觸發但斷尾**：
+
+`yt-player-response {fmtN:19, urlN:1}` → `yt-solve {resp:true}` → `yt-visionos {200, fmtN:17, urlN:17, hls:Y}` → `yt-plain-urls {n:17, itags:299,303,298,...}` → **然後沒有然後** — `yt-harvest` 沒 fires、items 仍 [blob]。
+
+### 🐛 大蟲：addYtStreamUrl TDZ（v1.1.5 引入，殺光所有 ytStream 卡）
+
+```js
+842:  diag("yt-stream-capture", { ..., kind, ext });   // v1.1.5 T6 把 ext 加進 diag
+851:  const ext = kind === "webm" ? ... ;               // 定義在 diag 下面 9 行
+```
+
+`const` TDZ → **每次 addYtStreamUrl 必拋 `ReferenceError: Cannot access 'ext' before initialization`**：
+
+- git blame：842 行＝`31629f6`（v1.1.5，21:56:21）；851 行＝`a36f32f`（原始碼，ext 本來就在 diag 下面）
+- v1.1.5 commit 後 **2 分鐘** diag #5 匯出（21:58:37）→ **items=[blob] 首次出現＝v1.1.5 拉下那一刻**，此後每輪都是 [blob]
+- 佐證一：`yt-stream-capture` 在 diag #4 之後任何一輪都没出現過（object literal 在 diag() 呼叫前求值 → 炸在函式裡 → 永遠記錄不到）
+- 佐證二：`yt-plain-urls` fires 但 `yt-harvest` 永遠跟著死（炸點在兩者之間）
+- 影響鏈：harvestYtPlainUrls @602/606 拋穿（無 try/catch）→ VID/AUD 卡全死 → ytBlobHidden 失效 → 使用者只看得到 blob 卡 → 全部下載走 MSE 被動路徑
+- node -e 實錘 TDZ 規則
+
+### v1.1.9 變更
+
+1. **TDZ 修**：`const ext` 移到 capture diag 之前（附 blame 註解）。
+2. **harvest try/catch**：addYtStreamUrl×2＋pushSeed 包 try/catch → 新 diag `yt-harvest-failed {src, error}`（同類炸點直接現形）。
+3. **webmMux N-track**：`length !== 2` 靜默 null → 分組架構：aG/vG 依 kind 收集所有 buffers、clusters 跨 buffer 合併＋tc 全域排序、block track vint 1/2；`why:"tracks"` diag；ok diag 加 `bufs`。**2-track 輸出位元組級不變**（cmp 迴歸通過）。
+4. **downloadMse**：`=== 2` → `>= 2`＋`tracks.every(isWebmBuf)`（N 軌全 WebM 也走 webmMux）；MP4 path 維持 `=== 2`。
+5. Harness N-track 測試：[a,a,v] → 907,005 B、clusters 5、ffprobe 雙軌、ffmpeg rc=0（dts warning＝合成輸入重複 timecode 屬預期）。
+6. manifest 1.1.9。
+
+### 實機測試（diag #9）
+
+Reload → F5 → 播 10–30 秒：
+
+- **VID/AUD 卡應該回來**：`yt-stream-capture` 首次開火＋`yt-harvest {vids, auds, vidItag, audItag}` 揭曉 visionos 17 個 url 的組成（前 12 個 itag 全 video-only — 剩 5 個有沒有 audio 是diag #9 第一個答案）
+- blob 卡被 ytBlobHidden 收起（有 ytStream 卡時）→ 點 VID 卡走串流路徑、點 blob 卡走 MSE 路徑都通
+- 4 buffers 情境 → 單一 `.webm`（N-track webmMux）
+- 若 harvest 還有炸點 → `yt-harvest-failed {error}` 直接給解答
