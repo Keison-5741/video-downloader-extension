@@ -475,7 +475,16 @@
     try {
       const list = collectYtPlayerResponses();
       const resp = list.find((v) => v && v.videoDetails) || list[0] || null;
-      diag("refresh-yt-meta", { resp: !!resp, n: list.length });
+      let respInfo = { resp: !!resp, n: list.length };
+      if (resp) {
+        const sdp = (resp.streamingData) || {};
+        const allf = (sdp.formats || []).concat(sdp.adaptiveFormats || []);
+        respInfo.sd = !!sdp;
+        respInfo.fmtN = allf.length;
+        respInfo.cipherN = allf.filter((x) => x.signatureCipher).length;
+        respInfo.keys = Object.keys(resp).join(",");
+      }
+      diag("refresh-yt-meta", respInfo);
       if (!resp) return;
       const sd = (resp.streamingData) || {};
       let fmt = null;
