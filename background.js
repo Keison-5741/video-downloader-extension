@@ -64,7 +64,11 @@ async function fetchRangeAsBase64(url, referer, start, end) {
   if (referer) headers.Referer = referer;
   const res = await swFetch(url, headers);
   if (!res.ok) {
-    return { ok: false, status: res.status, error: "HTTP " + res.status };
+    // 416 responses still carry the file size: bytes */TOTAL
+    let total416 = null;
+    const cr0 = res.headers.get("content-range");
+    if (cr0) { const m0 = /bytes \*\/(\d+)/.exec(cr0); if (m0) total416 = parseInt(m0[1], 10); }
+    return { ok: false, status: res.status, total: total416, error: "HTTP " + res.status };
   }
   let total = null;
   const cr = res.headers.get("content-range");

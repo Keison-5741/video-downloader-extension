@@ -98,25 +98,53 @@
     });
   }
 
-  // ---- capture signed stream urls (YouTube videoplayback) + generic media/segment requests ----
+  // ---- capture stream urls (YouTube videoplayback + generic media) ----
+  // YouTube: emit the FULL url (range/sq intact) plus parsed meta, so the
+  // content side can keep a per-format pool of candidate seeds and replay
+  // them with explicit ranges. Verified against googlevideo (2026-12):
+  //   - `range` is NOT part of sparams, so overriding it never breaks the sig
+  //   - Range header works (206 + content-range total); `range=` query works
+  //     too (200, exact slice, no preflight needed)
+  //   - OPTIONS preflight echoes Allow-Headers including Range
   if (!window.__VDL_NET_HOOKED__) {
     window.__VDL_NET_HOOKED__ = true;
-    var netSeen = {};
+    var netSeen = new Map(); // full-url dedupe (insertion-ordered, capped)
+    var NET_CAP = 600;
+    function qp(u, k) {
+      var m = u.match(new RegExp("[?&]" + k + "=([^&]*)"));
+      if (!m) return "";
+      try { return decodeURIComponent(m[1].replace(/\+/g, " ")); } catch (e) { return m[1]; }
+    }
     function emitNet(u) {
       try {
         if (!u || typeof u !== "string" || u.indexOf("://") === -1) return;
         // Skip S-ABR control session URLs: the player tracks are delivered
-        // via MSE, so these are not downloadable media files. Detect via the
-        // sabr=1 marker (the endpoint answers application/vnd.yt-ump).
+        // via MSE, so these are not downloadable media files.
         if (/[?&]sabr=1(?:&|$)/.test(u)) return;
         var isYt = u.indexOf("videoplayback") !== -1 && u.indexOf("googlevideo") !== -1;
         var path = u.split(/[?#]/)[0].toLowerCase();
         var isMedia = /\.(m3u8|mpd|ts|m4s|mp4|m4v|webm|mov)(\.|$)/.test(path) || path.endsWith(".m3u8") || path.endsWith(".mpd");
         if (!isYt && !isMedia) return;
-        var base = u.replace(/[?&]range=[^&]*/, "");
-        if (netSeen[base]) return;
-        netSeen[base] = true;
-        window.postMessage({ type: "vdl:net-url", url: base }, "*");
+        if (netSeen.has(u)) return;
+        netSeen.set(u, 1);
+        if (netSeen.size > NET_CAP) {
+          var oldest = netSeen.keys().next().value;
+          netSeen.delete(oldest);
+        }
+        if (isYt) {
+          var meta = {
+            itag: qp(u, "itag"),
+            ms: qp(u, "ms"),
+            mm: qp(u, "mm"),
+            mime: qp(u, "mime"),
+            sq: qp(u, "sq"),
+            range: qp(u, "range"),
+            hasSig: /[?&]sig=[^&]/.test(u)
+          };
+          window.postMessage({ type: "vdl:net-url", url: u, yt: true, meta: meta });
+        } else {
+          window.postMessage({ type: "vdl:net-url", url: u.replace(/[?&]range=[^&]*/, "") });
+        }
       } catch (e) {}
     }
     var origFetch = window.fetch;
@@ -132,5 +160,34 @@
       return origOpen.apply(this, arguments);
     };
     console.info("[VDL-NET] stream-url capture active (main-hook.js)");
+  }
+
+  // ---- ytcfg / ytInitialPlayerResponse relay (MAIN world -> content) ----
+  // The isolated-world script scan can pick a consent/stub response; the LIVE
+  // window.ytInitialPlayerResponse and ytcfg (INNERTUBE_CONTEXT/API key) are
+  // the authoritative sources. Content asks via vdl:yt-cfg-get.
+  if (!window.__VDL_CFG_HOOKED__) {
+    window.__VDL_CFG_HOOKED__ = true;
+    window.addEventListener("message", function (e) {
+      var d = e.data;
+      if (!d || d.type !== "vdl:yt-cfg-get" || e.source !== window) return;
+      var out = { type: "vdl:yt-cfg", id: d.id };
+      try { if (window.ytInitialPlayerResponse) out.ipr = window.ytInitialPlayerResponse; } catch (_) {}
+      try {
+        var cfg = window.ytcfg;
+        if (cfg && typeof cfg.get === "function") {
+          out.apiKey = cfg.get("INNERTUBE_API_KEY") || null;
+          var ctx = cfg.get("INNERTUBE_CONTEXT");
+          if (ctx) out.context = ctx;
+          out.clientVersion = cfg.get("INNERTUBE_CLIENT_VERSION") || null;
+        }
+      } catch (_) {}
+      try { window.postMessage(out, "*"); }
+      catch (_) {
+        // structured-clone failure (rare): retry without the big response
+        delete out.ipr;
+        try { window.postMessage(out, "*"); } catch (__) {}
+      }
+    });
   }
 })();

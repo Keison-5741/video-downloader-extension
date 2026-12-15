@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Video Downloader",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Detect and download media (MP4/WebM/HLS) playing on the current page.",
   "permissions": [
     "downloads",
@@ -55,7 +55,8 @@
     },
     {
       "matches": [
-        "<all_urls>"
+        "*://*.youtube.com/*",
+        "*://*.youtube-nocookie.com/*"
       ],
       "js": [
         "vendor/yt.solver.lib.gl.js",

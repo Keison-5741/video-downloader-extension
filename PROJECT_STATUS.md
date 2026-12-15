@@ -159,3 +159,121 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
 ## Tooling
 - `tools/yt-sig.mjs`: uses the yt-dlp/ejs solver to resolve a `signatureCipher` (e.g. itag=18) into a downloadable URL (curl Range verified 206). Requires `--player`, `--solver`, and the `meriyah`/`astring` deps in the environment.
 
+
+---
+
+# 第二輪（2026-12-15）：根因定位 + 修復落地（v1.1.0）
+
+> 本節優先於上方「待 Keison-5741 實測」— 兩個卡點都已定位並修復，待實機驗證。
+
+## 根因（Node 離線探測，非猜測）
+
+對 `dQw4w9WgXcQ` 的真實簽名 URL 做完整 range/CORS 行為矩陣（7 組合 + preflight + EOF + 組檔）：
+
+1. **卡點②「Failed to fetch」的真因是 CORS，不是簽名**：未簽名/過期 URL 被 googlevideo 拒為 **403，而 403 回應沒有 ACAO 標頭** → 瀏覽器只報 `Failed to fetch`。旧程式碼把 `range=` 去掉當 base URL 再擷，簽名就死了。
+2. **`range` 不在 sparams 內** → 對已簽名 URL 任意覆蓋 range 不會破壞簽名（query 與 header 两种写法都實測位元組一致）。
+3. **OPTIONS preflight**：`Access-Control-Allow-Headers` 含 `Range`（**不含 Referer** — Referer 非必填）；但 `Access-Control-Expose-Headers` **不含 `Content-Range`** → 頁面 context 的跨源 fetch 讀不到 total。
+4. **EOF 行為**：query `range=` 起點 ≥ total → **HTTP 400**；Range header → **416**（`bytes */TOTAL`）。query range 回 200 + 精確 slice。
+5. **innertube 側門**：`/youtubei/v1/player` 用頁面 INNERTUBE_CONTEXT（WEB/MWEB/clean/+client headers）一律 `UNPLAYABLE: "The page needs to be reloaded."`；ANDROID/IOS 直接 400 →  dependence on session cookies，只能當 best-effort 後備。
+
+## 修復內容
+
+### main-hook.js
+- **NET hook 改發完整 URL + meta**（`{type:"vdl:net-url", url, yt:true, meta:{itag,ms,mm,mime,sq,range,hasSig}}`），不再只發去 range 的 base — content 端建 per-card **URL pool**，每個簽名 chunk URL 都是重播候選。
+- **新增 ytcfg/ipr relay**：content 發 `vdl:yt-cfg-get` → MAIN world 回 `window.ytInitialPlayerResponse`（live）+ `ytcfg.get()` 的 `INNERTUBE_CONTEXT`/`INNERTUBE_API_KEY`/client version。
+
+### content.js
+- **`fetchYtPlayerResponse()` 三層梯子**：① relay 的 live window property → ② script-tag 掃描 → ③ innertube same-origin POST（10s 節流）。修掉「parse 到 consent/stub 版本、fmt:false」的卡點①。每次來源結果記 `yt-player-response` diag（via/sd/fmtN/cipherN）。
+- **`addYtStreamUrl()` → pool 版**：`ytStreamSeen` 改 full-URL Map；卡片帶 `pool[]` + `itag`；`ytSeedScore()` 排序（signed +6、range 從 0 起 +3、sq 空 +1）。
+- **`fetchYtStreamBytes(item, signal, onProgress)` → 策略梯子**：seed pool × 3 策略（`sw` Range header / `page` Range header / `page` query-range）。4MB chunks、3 並行、magic-byte 驗證（ftyp/moov/webm/TS/OggS，擋掉「133KB 小檔案」類假成功）、total 未知時 **400-walk** 結尾、AbortController 全程支援。實測兩策略組出 **byte-identical** 的 11,829,048B。
+- **`refreshYtMeta()` async 化**：per-video cache（不再每 4s 掃 script）；sig-solve 路 15s 重試保留；`findCipherFormat`/`trySolveSignatureCipher` 抽離。
+- **效能**：`render()` 加簽名比對（內容沒變不重建 innerHTML — 修掉每 4s 重建导致選單關閉/進度列閃爍）；MutationObserver 1.5s 節流（leading+trailing）；player.js（~3MB）快取；`fetchRangeDirect` 改 `credentials:"omit"`（googlevideo 不吃 cookie，PII 衛生）+ 416 抓 total。
+- **>200MB 檔案**改走 `showSaveFilePicker` 寫盤（避開巨型 base64 message），失敗回退 data URL。
+
+### background.js
+- `fetchRangeAsBase64`：416 回應也從 `content-range: bytes */TOTAL` 回收 total。
+
+### manifest.json
+- **solver 三件套（~660KB MAIN world）只在 `*.youtube.com` / `*.youtube-nocookie.com` 載入** — 其他網站不再白白注入。版本 1.0.0 → **1.1.0**。
+
+### tools/yt-sig.mjs
+- `ytInitialPlayerResponse` 解析改 **brace-matching**（lazy regex 在 2026-12 watch 頁多抓 80,153 vs 正確 71,153 字元 → JSON.parse 爆）。
+- `--deps` 相對路徑改 `path.resolve(cwd)`。離線實跑：exit 0、curl 206 verified。
+
+## 驗證（Node + 真實 googlevideo）
+
+- Range 行為矩陣、preflight、EOF、6-chunk 組檔 — 全記錄於本輪探測（見 git log 前文）。
+- **ladder 演演算法移植測試**（`test-ladder.mjs`）：query walk → 11,829,048B；page 並行（2 chunks/199ms）→ 11,829,048B；**byte-identical**；seed 排序 `[10:range=0-, 10:no-range, 7:mid-file, 4:unsigned]` 正確。
+- `node --check` 全過（content/main-hook/background/mse-inject/boot/yt-sig）。
+
+## 待實機驗證（Chrome）
+
+1. chrome://extensions → Reload → YouTube watch 頁 F5 → 開啟面板 → **播放 5–10 秒**。
+2. 看 VID/AUD 卡出現（console 應有 `[VDL-NET]` capture + `yt-player-response` diag 顯示 `via:"window"` 或 `"script"`、`fmtN>0`）。
+3. 點 VID 卡 Download → 進度顯示 MB/total → 完成後檔案應為**數十 MB 完整可播**（非 133KB）。
+4. 失敗 → 匯出 diag（🔬 按鈕）：看 `yt-stream-probe-failed` 的 strat/error 組合、`yt-player-response` 的 via/fmtN。
+
+## 已考慮但未做（記錄）
+
+- **VID+AUD mux 成單檔**：目前兩卡各下一檔（itag 18 單檔路徑存在時优先）。
+- **>200MB picker 路徑**：showSaveFilePicker 在 fetch 完成後呼叫，transient activation 可能已失效 → best-effort，失敗回退 data URL。
+- **innertube ANDROID/IOS client 組合**：離實測 400，未深挖完整 client 引數；页面內 same-origin + cookie 的版本理論上更穩，留待實機 diag 驗證。
+
+---
+
+# Round 2 (2026-12-15): root causes found, fixes landed (v1.1.0)
+
+> This section supersedes "Pending: Keison-5741 to test" above — both blockers are located and fixed; awaiting on-device verification.
+
+## Root causes (Node probes, not guesses)
+
+Full range/CORS behavior matrix against a real signed URL for `dQw4w9WgXcQ` (7 combinations + preflight + EOF + reassembly):
+
+1. **Blocker ② "Failed to fetch" was CORS, not signatures**: an unsigned/expired URL gets a **403 from googlevideo with no ACAO header** → the browser only reports `Failed to fetch`. The old code stripped `range=` into a base URL, killing the signature.
+2. **`range` is not part of sparams** → overriding it on a signed URL never breaks the sig (query and header forms produce byte-identical slices).
+3. **OPTIONS preflight**: `Access-Control-Allow-Headers` includes `Range` (**not** `Referer` — Referer is optional); but `Access-Control-Expose-Headers` lacks `Content-Range` → page-context cross-origin fetches cannot read the total.
+4. **EOF behavior**: query `range=` with start ≥ total → **HTTP 400**; Range header → **416** (`bytes */TOTAL`). Query range returns 200 + exact slice.
+5. **Innertube side-channel**: `/youtubei/v1/player` with the page's INNERTUBE_CONTEXT (WEB/MWEB/clean/+client headers) → always `UNPLAYABLE: "The page needs to be reloaded."`; ANDROID/IOS → 400. Session-cookie dependent → best-effort fallback only.
+
+## Fixes
+
+### main-hook.js
+- **NET hook now emits the FULL url + meta** (`{type:"vdl:net-url", url, yt:true, meta:{itag,ms,mm,mime,sq,range,hasSig}}`) instead of only the range-stripped base — the content side builds a per-card **URL pool**; every signed chunk URL is a replay candidate.
+- **New ytcfg/ipr relay**: content posts `vdl:yt-cfg-get` → MAIN world replies with the live `window.ytInitialPlayerResponse` + `ytcfg.get()` values (`INNERTUBE_CONTEXT`, `INNERTUBE_API_KEY`, client version).
+
+### content.js
+- **`fetchYtPlayerResponse()` 3-tier ladder**: ① relayed live window property → ② script-tag scan → ③ innertube same-origin POST (10s throttle). Fixes blocker ① (parsing a consent/stub response with `fmt:false`). Every outcome recorded as a `yt-player-response` diag (via/sd/fmtN/cipherN).
+- **`addYtStreamUrl()` → pool version**: `ytStreamSeen` is now a full-URL Map; cards carry `pool[]` + `itag`; `ytSeedScore()` ranks seeds (signed +6, range-from-0 +3, empty sq +1).
+- **`fetchYtStreamBytes(item, signal, onProgress)` → strategy ladder**: seed pool × 3 strategies (`sw` Range header / `page` Range header / `page` query-range). 4MB chunks, 3-way parallelism, magic-byte validation (ftyp/moov/webm/TS/OggS — kills the "133KB tiny file" class of fake successes), **400-walk** when total is unknown, full AbortController support. Both strategies reassembled a **byte-identical** 11,829,048B file in testing.
+- **`refreshYtMeta()` made async**: per-video caching (no more 4s script scans); 15s sig-solve retry kept; `findCipherFormat`/`trySolveSignatureCipher` extracted.
+- **Performance**: `render()` signature diffing (no innerHTML rebuild when nothing changed — fixes menus closing / progress flicker every 4s); MutationObserver throttled to 1.5s (leading+trailing); player.js (~3MB) cached; `fetchRangeDirect` switched to `credentials:"omit"` (googlevideo needs no cookies — PII hygiene) + recovers total from 416.
+- **Files > 200MB** stream to disk via `showSaveFilePicker` (avoids one giant base64 message), falling back to the data URL.
+
+### background.js
+- `fetchRangeAsBase64`: 416 responses also recover the total from `content-range: bytes */TOTAL`.
+
+### manifest.json
+- **Solver trio (~660KB MAIN world) now loads only on `*.youtube.com` / `*.youtube-nocookie.com`** — no more injecting it on every page. Version 1.0.0 → **1.1.0**.
+
+### tools/yt-sig.mjs
+- `ytInitialPlayerResponse` parsing switched to **brace matching** (the lazy regex over-grabbed 80,153 chars vs the correct 71,153 on the 2026-12 watch page → JSON.parse blew up).
+- `--deps` relative paths resolved against cwd. Offline run: exit 0, curl 206 verified.
+
+## Verification (Node + real googlevideo)
+
+- Range matrix, preflight, EOF, 6-chunk reassembly — all recorded this round.
+- **Ladder algorithm port test** (`test-ladder.mjs`): query walk → 11,829,048B; page parallel (2 chunks/199ms) → 11,829,048B; **byte-identical**; seed order `[10:range=0-, 10:no-range, 7:mid-file, 4:unsigned]` correct.
+- `node --check` passes on all six JS files.
+
+## Pending on-device verification (Chrome)
+
+1. chrome://extensions → Reload → F5 a YouTube watch page → open panel → **play 5–10 seconds**.
+2. VID/AUD cards should appear (console: `[VDL-NET]` capture + a `yt-player-response` diag showing `via:"window"` or `"script"`, `fmtN>0`).
+3. Click Download on VID → progress shows MB/total → the file should be **tens of MB, complete and playable** (not 133KB).
+4. On failure → export diag (🔬): check `yt-stream-probe-failed` strat/error combos and `yt-player-response` via/fmtN.
+
+## Considered but not done (recorded)
+
+- **VID+AUD mux into one file**: the two cards still download separately (itag 18 progressive path remains the single-file option).
+- **>200MB picker path**: `showSaveFilePicker` is called after the fetch completes, so transient activation may have lapsed → best-effort, falls back to the data URL.
+- **Innertube ANDROID/IOS client combos**: 400 in offline probes, full client-argument sets not exhausted; the in-page same-origin + cookie variant should be more reliable — pending on-device diag.

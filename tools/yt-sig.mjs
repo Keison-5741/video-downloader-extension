@@ -42,7 +42,7 @@ const args = parseArgs(process.argv);
 const playerPath = args.player || '/tmp/ejs-test2/player.js';
 const htmlPath = args.html || '/tmp/yt2.html';
 const solverPath = args.solver || '/tmp/ejs-test2/yt.solver.core.js';
-const depsDir = args.deps || '/tmp/ejs-test/node_modules';
+const depsDir = path.resolve(process.cwd(), args.deps || '/tmp/ejs-test/node_modules');
 const outPath = args.out || path.join(__dirname, 'yt-sig-result.json');
 
 function log(...m) { console.log('[yt-sig]', ...m); }
@@ -56,9 +56,32 @@ function redacted(url) {
 // ---------- 1. parse itag=18 signatureCipher from the watch page ----------
 log('parsing', htmlPath);
 const html = fs.readFileSync(htmlPath, 'utf8');
-const m = html.match(/ytInitialPlayerResponse\s*=\s*(\{.*?\});\s*<\/script>/s);
-if (!m) throw new Error('ytInitialPlayerResponse not found in ' + htmlPath);
-const pr = JSON.parse(m[1]);
+// Brace-match the assignment. The lazy regex `\{.*?\};\s*<\/script>` over-grabs
+// when the surrounding page contains `});</script>`-like sequences (observed on
+// the 2026-12 watch page: 80,153 chars captured vs the correct 71,153).
+function matchBrace(text, start) {
+  let depth = 0, inStr = false, esc = false;
+  for (let j = start; j < text.length; j++) {
+    const c = text[j];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+    } else {
+      if (c === '"') inStr = true;
+      else if (c === '{') depth++;
+      else if (c === '}') { depth--; if (depth === 0) return j; }
+    }
+  }
+  return -1;
+}
+const iprIdx = html.indexOf('ytInitialPlayerResponse');
+if (iprIdx === -1) throw new Error('ytInitialPlayerResponse not found in ' + htmlPath);
+const iprEq = html.indexOf('=', iprIdx);
+const iprStart = html.indexOf('{', iprEq);
+const iprEnd = iprStart === -1 ? -1 : matchBrace(html, iprStart);
+if (iprEnd === -1) throw new Error('unbalanced ytInitialPlayerResponse in ' + htmlPath);
+const pr = JSON.parse(html.slice(iprStart, iprEnd + 1));
 
 let fmt = null;
 for (const arr of [pr?.streamingData?.adaptiveFormats ?? [], pr?.streamingData?.formats ?? []]) {
