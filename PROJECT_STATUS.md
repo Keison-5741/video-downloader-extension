@@ -557,3 +557,66 @@ content 端 `requestMse` handler 原樣收進 `ev.data.buffers` → **trackKind/
 ### v1.1.8 路線：opus EBML→MP4 remux（單檔）
 
 ffmpeg 模板已驗證（probe251）：dOps 19B `00 00 00 13 64 4f 70 73|00 02 01 38 00 00 bb 80 00 00 00 00 00 00`（ch=2/preskip=312/sr=48000 BE/gain=0/mapping=0）、stsd entry fourcc=`opus`（75B）。要做：EBML cluster walk → SimpleBlock → Opus packets＋timestamps → 組 audio trak（tkhd/mdhd/minf/stbl:stsd/stts/stsz/stco）→ 掛進 video moov → mdat。constant 960 samples/packet（opus 20ms@48k）起步。
+
+---
+
+## 第三輪半之六（2026-12-15）：diag #7 → 雙 WebM → WebM Mux（v1.1.8）
+
+### diag #7（14:24、12 條、v1.1.7 已載入）
+
+兩軌 head 皆 `1a 45 df a3`（EBML）→ trackKind 判對（v1.1.6 P2 生效）：
+`{container:"webm", kind:"audio", 567860}`／`{container:"webm", kind:"video", 6686533}` →
+mux 走過 kind 關 → **`mse-mux-null {why:"moov"}`**（muxIntoSingle 是 MP4-only，WebM 無 moov）→
+fallback 存兩顆 `.webm`（1339/1340 complete，副檔名終於對）。
+
+→ **最後一關＝WebM＋WebM → WebM mux**。
+
+### 容器解剖（ref.webm 649B 模板＋ref4.webm 64k 對照＋ffprobe packet dump）
+
+**SimpleBlock framing 定讞**（本輪最大突破）：
+
+```
+[a3]         element ID（0xA3 = SimpleBlock）
+[size vint]  content size = data + 4（track 1B + tc 2B + flags 1B）
+[track vint] 軌道號（0x81 → 1）
+[tc i16 BE]  相對 timecode
+[flags u8]   0x80
+[data]       幀位元組（長度由 size 欄位界定）
+```
+
+- 5/5 實測吻合：7=3+4、314=310+4、203=199+4、211=207+4（ref 靜音 3B 幀、ref4 64k 199–310B 幀）
+- pos 序列驗證：ref4 delta 317/206/214 ＝ 1+2+content
+- Cluster：`1f 43 b6 75`＋size＋Timecode `e7 81`（absolute ms、**uint BE**）＋block 序列
+- TrackEntry：CodecPrivate＝**OpusHead 19B 原樣** → mux 免 dOps 轉換、免算 CodecDelay
+- BlockGroup `a0 93`：ffmpeg 只用在最後一幀（Skip Samples side data）— mux 用不到，全 SimpleBlock 即可
+- EBML header 兩軌位元組級相同（36B）→ 直接沿用；Segment 改 unknown-size（`01 FF×7`）省總長計算
+- **element data（TrackNumber/TrackType/Timecode）是 uint BE、只有 ID 和 size 是 vint** — 原型階段把 `01` 當 vint 讀（找不到 marker → w=8 垃圾值 32586809261931185）踩過這個坑
+
+### 原型（Python → JS）
+
+- probe251（audio 400KB 字首）＋probe248（video 400KB 字首）→ parse → TrackEntry 重編（1/2）→ Cluster 按 tc 排序交錯 → block track vint 就地改寫（同寬 vint）→ Segment unknown-size
+- ffprobe：`opus,audio,48000,2`＋`vp9,video,1920,1080`、**零錯誤**（修正 uint/vint 前會報 Invalid track number）
+- ffmpeg 完整解碼 rc=0、stderr clean；packets audio 1000／video 152
+- **JS 版＝Python 版 byte-identical**（cmp 通過）＋parse-back 驗證（hdr 36、clusters 3、TEs 2、info ✓）
+- 248 Info 實測：TimecodeScale=1,000,000（1ms）、Duration=683,841ms（與 251 同一片）、MuxingApp/WritingApp=`google/video-file`
+
+### v1.1.8 變更
+
+1. **webmMux**（content.js，271 行函式群）：
+   - `webmVid`/`webmVint`/`webmIsUnk`/`webmWriteVint`/`webmMinWidth`/`webmConcat` — EBML 原語
+   - `webmParse` — top-level Segment＋**bare Cluster**（MSE chunk 串接任何佈局都吞）；truncated cluster 標記
+   - `webmTeKind` — TrackType(2=audio/1=video)＋CodecID(A_/V_) 分類，失敗退 trackKind
+   - `webmPatchTe` — TrackNumber uint BE 同寬改寫
+   - `webmRewriteBlocks` — A3 SimpleBlock／A0 BlockGroup 內 A1 Block 的 track vint 就地改寫
+   - `webmMux` — EBML header(copy)＋Segment(unknown)＋Info(copy)＋Tracks(合併)＋Clusters(tc 排序)
+2. **downloadMse 接線**：兩軌皆 EBML → webmMux 優先 → 單檔 `.webm`（toast「已存合併 WebM」）；失敗掉回 muxIntoSingle（MP4 路徑保留）；新 diag `mse-webm-mux-null {why:kind/info/te}`、`mse-webm-mux-failed {error}`、`mse-webm-mux-ok {bytes,clusters}`。
+3. **tools/webm-mux-test.mjs** — 離線 harness（同函式群＋probe 輸入＋cmp 比對）。
+4. manifest 1.1.8。
+
+### 實機測試
+
+Reload 外掛 → F5 → 播 10–30 秒 → 按 blob 卡 → Expect 單一檔 `標題.webm`：
+
+- diag `mse-webm-mux-ok {bytes, clusters}`
+- 失敗路徑：`mse-webm-mux-null {why}`／`mse-webm-mux-failed {error}` → 掉回兩檔
+- 混合容器（WebM＋MP4）仍是兩檔（webmMux 只吃雙 WebM；MP4 mux 路徑不動）
