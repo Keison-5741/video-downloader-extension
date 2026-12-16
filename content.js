@@ -293,6 +293,17 @@
       item.thumb = captureThumb(el);
       if (el.videoWidth && el.videoHeight) item.res = el.videoWidth + "x" + el.videoHeight;
     }
+    // v1.1.13: one card per source. The player captures the master playlist
+    // first, then the variant(s) — same title, same kind, same episode
+    // (diag #13: index.m3u8 + 3000k/hls/mixed.m3u8 → two identical HLS
+    // cards). Keep the FIRST (the master: it powers the quality dropdown
+    // and loadHls resolves it to the best variant anyway) and skip the
+    // duplicate. Only when the title is known — empty titles would
+    // otherwise collapse unrelated streams.
+    if (kind === "hls" && item.title) {
+      const dup = items.find((i) => i.kind === "hls" && i.title === item.title);
+      if (dup) return dup;
+    }
     items.unshift(item);
     if (items.length > MAX_ITEMS) items.length = MAX_ITEMS;
     return item;
@@ -1452,6 +1463,35 @@
     } catch (e) {
       if (writer) { try { await writer.abort(); } catch (_) {} }
       throw e;
+    }
+    // v1.1.13: TS → MP4 remux in the browser (mux.js Transmuxer, Apache-2.0,
+    // vendor/mux.min.js). Diag #13 (kantv.app) saved a 683 MB .ts — valid,
+    // but mp4 is the container people actually want. Push the ordered
+    // (already ts-shifted) segments through the transmuxer; mux.js 7 emits
+    // "combined" data events carrying initSegment + fragment data — init
+    // must precede the fragments or ffprobe chokes ("no tfhd was found").
+    // Any failure falls back to the plain .ts blob below.
+    if (isTs && window.muxjs && window.muxjs.mp4 && window.muxjs.mp4.Transmuxer) {
+      try {
+        const t0 = Date.now();
+        const tr = new window.muxjs.mp4.Transmuxer();
+        const chunks = [];
+        let initDone = false;
+        tr.on("data", (seg) => {
+          if (seg && seg.initSegment && !initDone) { chunks.push(seg.initSegment); initDone = true; }
+          if (seg && seg.data) chunks.push(seg.data);
+        });
+        for (let i = 0; i < n; i++) tr.push(segParts[i] instanceof Uint8Array ? segParts[i] : new Uint8Array(segParts[i]));
+        tr.flush();
+        if (initDone && chunks.length > 1) {
+          const mp4 = new Blob(chunks, { type: "video/mp4" });
+          diag("hls-remux", { segments: n, tsBytes: totalBytes, mp4Bytes: mp4.size, ms: Date.now() - t0 });
+          return { blob: mp4, ext: "mp4", mime: "video/mp4", bytes: mp4.size };
+        }
+        diag("hls-remux-empty", { segments: n, chunks: chunks.length });
+      } catch (e) {
+        diag("hls-remux-fail", { error: String((e && e.message) || e) });
+      }
     }
     for (let i = 0; i < n; i++) {
       if (!segParts[i]) throw new Error("segment " + (i + 1) + " / " + n + " 下載失敗");
@@ -2711,14 +2751,14 @@
       '<div class="vdl-drag"></div>' +
       '<div class="vdl-scroll"></div>' +
       '<div class="vdl-footer">' +
-      '  <button class="vdl-iconbtn" data-act="settings" title="Settings">&#9881;</button>' +
-      '  <button class="vdl-iconbtn" data-act="history" title="History">&#128339;</button>' +
-      '  <button class="vdl-iconbtn" data-act="clear" title="Clear list">&#128465;</button>' +
+      '  <button class="vdl-iconbtn" data-act="settings" title="Settings 設定">&#9881;</button>' +
+      '  <button class="vdl-iconbtn" data-act="history" title="Re-scan page (重新掃描)">&#8635;</button>' +
+      '  <button class="vdl-iconbtn" data-act="clear" title="Clear list (清空列表)">&#128465;</button>' +
       '  <span class="vdl-spacer"></span>' +
-      '  <button class="vdl-iconbtn" data-act="diag-reset" title="清除診斷 Log (Clear diagnostics)">&#128165;</button>' +
-      '  <button class="vdl-iconbtn" data-act="help" title="Help">&#63;</button>' +
-      '  <button class="vdl-iconbtn" data-act="pin" title="Pin/Unpin">&#128204;</button>' +
-      '  <button class="vdl-iconbtn" data-act="diag" title="匯出診斷 Log (Export diagnostics)">&#128300;</button>' +
+      '  <button class="vdl-iconbtn" data-act="diag-reset" title="清除診斷 Log (Clear diagnostics)">&#128465;</button>' +
+      '  <button class="vdl-iconbtn" data-act="diag" title="匯出診斷 Log (Export diagnostics)">&#128203;</button>' +
+      '  <button class="vdl-iconbtn" data-act="pin" title="Pin/Unpin (釘選)">&#128204;</button>' +
+      '  <button class="vdl-iconbtn" data-act="help" title="Help (說明)">&#63;</button>' +
       '</div>';
 
     scrollEl = rootEl.querySelector(".vdl-scroll");
@@ -2755,15 +2795,17 @@
   // unconditional innerHTML rebuild would close open menus and rewire every
   // card continuously.
   let lastRenderSig = "";
-  function ytBlobHidden() {
-    // Signed stream cards supersede the passive MSE fragment card: showing
-    // both invites "why two files?" downloads. The blob item stays in
-    // `items` as the download fallback.
-    return isYouTubeWatchPage() && items.some((i) => i.ytStream) && items.some((i) => i.kind === "blob");
+  function blobHidden() {
+    // Signed stream cards / complete HLS playlists supersede the passive
+    // MSE fragment card: showing both invites "why two files?" downloads
+    // (and on HLS pages the blob card is redundant — the whole episode is
+    // in the playlist). The blob item stays in `items` as the fallback.
+    return items.some((i) => i.kind === "blob") &&
+      (items.some((i) => i.ytStream) || items.some((i) => i.kind === "hls"));
   }
   function itemsSignature() {
     return [
-      open ? 1 : 0, helpVisible ? 1 : 0, premiumDismissed ? 1 : 0, items.length, ytBlobHidden() ? 1 : 0,
+      open ? 1 : 0, helpVisible ? 1 : 0, premiumDismissed ? 1 : 0, items.length, blobHidden() ? 1 : 0,
       items.map((i) => [
         i.id, i.title, i.tag || "", i.kind, i.segCount || 0,
         i._downloading ? 1 : 0, i._progressPct || 0, i.sigSolved ? 1 : 0,
@@ -2785,7 +2827,7 @@
         '  <button class="vdl-x" data-close="premium" title="Dismiss">&#10005;</button>' +
         '</div>';
     }
-    const hideBlob = ytBlobHidden();
+    const hideBlob = blobHidden();
     const shown = hideBlob ? items.filter((i) => i.kind !== "blob") : items;
     if (!shown.length) {
       html += '<div class="vdl-empty">No media detected yet.<br>Start playing the video, then use Force detection.</div>';
