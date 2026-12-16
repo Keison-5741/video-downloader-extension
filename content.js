@@ -1611,6 +1611,26 @@
     return baseName(item) + "." + ext;
   }
 
+  // ---- Task 4: output verification gate (v1.1.19) ----
+  // Every MP4-family save runs verifyMp4 (verify.js) before it lands.
+  // tier "fail" blocks the save - a verification failure must not count as
+  // success (rule #7); "warn" saves with a notice; a crash inside the gate
+  // never blocks (rule #5: never worse than no gate).
+  async function verifyGate(blob, filename, tag, expectVideo) {
+    if (!/\.(mp4|m4v|m4a)$/i.test(filename)) {
+      diag("verify-skip", { tag: tag, file: filename, why: "non-mp4 container" });
+      return { blocked: false, tier: "skip", reasons: [] };
+    }
+    try {
+      const rep = verifyMp4(new Uint8Array(await blob.arrayBuffer()), { expectVideo: expectVideo !== false });
+      diag("verify", { tag: tag, file: filename, bytes: blob.size, tier: rep.tier, reasons: rep.reasons, info: rep.info });
+      return { blocked: rep.tier === "fail", tier: rep.tier, reasons: rep.reasons };
+    } catch (e) {
+      diag("verify-crash", { tag: tag, file: filename, error: String((e && e.message) || e) });
+      return { blocked: false, tier: "warn", reasons: [] };
+    }
+  }
+
   function saveBlob(blob, filename) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -2369,11 +2389,22 @@
       }
     }
     if (muxed) {
-      saveBlob(muxed.blob, base + (muxLabel === "WebM" ? ".webm" : ".mp4"));
-      const full = !!(stats && stats.bufferedEnd && item.duration && stats.bufferedEnd >= item.duration - 0.5);
-      toast("已存合併 " + muxLabel + "（" + (muxed.bytes / 1048576).toFixed(1) + " MB，" + (full ? "完整收集" : "已緩衝部分") + "）");
+      // T4 gate: mux requires both tracks -> expectVideo true; .webm skips.
+      const mFile = base + (muxLabel === "WebM" ? ".webm" : ".mp4");
+      const vg1 = await verifyGate(muxed.blob, mFile, "mse-mux", true);
+      if (vg1.blocked) {
+        toast("驗證未過・未存檔：" + vg1.reasons.join("；"), true);
+      } else {
+        saveBlob(muxed.blob, mFile);
+        const full = !!(stats && stats.bufferedEnd && item.duration && stats.bufferedEnd >= item.duration - 0.5);
+        toast("已存合併 " + muxLabel + "（" + (muxed.bytes / 1048576).toFixed(1) + " MB，" + (full ? "完整收集" : "已緩衝部分") + (vg1.tier === "warn" ? "・驗證警告" : "") + "）");
+      }
     } else {
-      tracks.forEach((ab, i) => {
+      // T4 gate: per-track files - "_audio" suffix is a legal audio-only save.
+      let savedN = 0;
+      let warnAny = false;
+      for (let i = 0; i < tracks.length; i++) {
+        const ab = tracks[i];
         // Per-container type/ext: diag #5 showed a WebM track saved as .mp4.
         const isWebm = ab.length > 3 && ab[0] === 0x1a && ab[1] === 0x45 && ab[2] === 0xdf && ab[3] === 0xa3;
         const blob = new Blob([ab], { type: isWebm ? "video/webm" : "video/mp4" });
@@ -2384,12 +2415,20 @@
           if (!k2) { const hh = hints[i] || ""; k2 = /audio/i.test(hh) ? "audio" : /video/i.test(hh) ? "video" : ""; }
           suffix = "_" + (k2 === "video" ? "video" : k2 === "audio" ? "audio" : String(i + 1));
         }
-        saveBlob(blob, base + suffix + "." + (isWebm ? "webm" : "mp4"));
-      });
+        const gFile = base + suffix + "." + (isWebm ? "webm" : "mp4");
+        const vg = await verifyGate(blob, gFile, "mse-track" + (i + 1), suffix !== "_audio");
+        if (vg.blocked) {
+          toast("驗證未過・未存檔（軌 " + (i + 1) + "）：" + vg.reasons.join("；"), true);
+          continue;
+        }
+        if (vg.tier === "warn") warnAny = true;
+        saveBlob(blob, gFile);
+        savedN++;
+      }
       const totalBytes = tracks.reduce((s, ab) => s + ab.byteLength, 0);
       const mb = (totalBytes / 1048576).toFixed(1);
       const full = !!(stats && stats.bufferedEnd && item.duration && stats.bufferedEnd >= item.duration - 0.5);
-      toast("已存 " + tracks.length + " 軌 fMP4（" + mb + " MB，" + (full ? "完整收集" : "已緩衝部分") + "）", !full && totalBytes < 20 * 1048576);
+      if (savedN) toast("已存 " + savedN + (savedN === tracks.length ? "" : " / " + tracks.length) + " 軌 fMP4（" + mb + " MB，" + (full ? "完整收集" : "已緩衝部分") + (warnAny ? "・驗證警告" : "") + "）", !full && totalBytes < 20 * 1048576);
     }
   }
 
@@ -2589,10 +2628,18 @@
       downloadSegmentsFull(item, (cur, tot) => {
         const pct = Math.min(100, Math.round((cur / Math.max(tot, cur)) * 100));
         setProgress(item, pct, "下載中 " + pct + "%（" + cur + "/" + tot + " 段）");
-      }, ac.signal).then((r) => {
-        diag("segments-saved", { file: buildFilename(item, r.ext), bytes: r.blob.size });
-        saveBlob(r.blob, buildFilename(item, r.ext));
-        toast("已下載整片（依清單/編號補齊） " + buildFilename(item, r.ext));
+      }, ac.signal).then(async (r) => {
+        // T4 gate: seg-group raw concat may lack moov (fragment-only) -> blocked.
+        const gFile3 = buildFilename(item, r.ext);
+        const vg3 = await verifyGate(r.blob, gFile3, "seg-group", true);
+        if (vg3.blocked) {
+          diag("segments-blocked", { file: gFile3, bytes: r.blob.size, reasons: vg3.reasons });
+          toast("驗證未過・未存檔（segment 補齊）：" + vg3.reasons.join("；"), true);
+        } else {
+          diag("segments-saved", { file: gFile3, bytes: r.blob.size });
+          saveBlob(r.blob, gFile3);
+          toast("已下載整片（依清單/編號補齊） " + gFile3 + (vg3.tier === "warn" ? "・驗證警告" : ""));
+        }
       }).catch((e) => { diag("segments-failed", { error: e.message }); toast(e.name === "AbortError" ? "已取消下載" : "整片下載失敗：" + e.message + "（若路徑非數字編號，請改用 HLS 清單項目）", e.name !== "AbortError"); })
         .finally(() => { clearProgress(item); item._abort = null; if (activeAbort === ac) activeAbort = null; });
       return;
@@ -2647,10 +2694,18 @@
       downloadHls(item, item.quality, (cur, tot) => {
         const pct = Math.round((cur / tot) * 100);
         setProgress(item, pct, "下載中 " + pct + "%（" + cur + "/" + tot + " 段）");
-      }, ac.signal).then((r) => {
+      }, ac.signal).then(async (r) => {
         diag("hls-saved", { file: buildFilename(item, r.ext), bytes: r.bytes || (r.blob && r.blob.size), streamed: !!r.streamed });
-        if (!r.streamed && r.blob) saveBlob(r.blob, buildFilename(item, r.ext));
-        toast("已下載整片 " + buildFilename(item, r.ext) + "（" + ((r.bytes || 0) / 1048576).toFixed(1) + " MB）");
+        // T4 gate: non-streamed saves land via saveBlob -> verify first.
+        if (!r.streamed && r.blob) {
+          const gFile5 = buildFilename(item, r.ext);
+          const vg5 = await verifyGate(r.blob, gFile5, "hls", true);
+          if (vg5.blocked) { toast("驗證未過・未存檔：" + vg5.reasons.join("；"), true); return; }
+          saveBlob(r.blob, gFile5);
+          toast("已下載整片 " + gFile5 + "（" + ((r.bytes || 0) / 1048576).toFixed(1) + " MB）" + (vg5.tier === "warn" ? "・驗證警告" : ""));
+        } else {
+          toast("已下載整片 " + buildFilename(item, r.ext) + "（" + ((r.bytes || 0) / 1048576).toFixed(1) + " MB）");
+        }
       }).catch((e) => { diag("hls-failed", { error: e.message }); toast(e.name === "AbortError" ? "已取消下載" : "Download failed: " + e.message, e.name !== "AbortError"); }).finally(() => {
         clearProgress(item);
         item._abort = null;
@@ -2736,6 +2791,16 @@
         const dMime = /^(video|audio)\/[a-z0-9.+-]+/i.test(item.mime || "") ? item.mime.split(";")[0].trim()
           : ext === "webm" ? "video/webm" : ext === "m4a" ? "audio/mp4" : "video/mp4";
         const BIG = 45 * 1048576;
+        // T4 gate (v1.1.19): one verification for all three save routes below
+        // (picker / anchor / base64 handoff) - body is verified exactly once.
+        // Blocked -> no file lands on any route; if the gate's await costs the
+        // picker its transient activation, the existing catch below degrades
+        // to the anchor route (gesture-free, no message-size cap).
+        const vgY = await verifyGate(new Blob([body]), file, "yt-stream", !/^audio\//i.test(dMime));
+        if (vgY.blocked) {
+          toast("驗證未過・未下載：" + vgY.reasons.join("；"), true);
+          return;
+        }
         if (body.length > BIG && window.showSaveFilePicker) {
           try {
             const fh = await window.showSaveFilePicker({ suggestedName: file });

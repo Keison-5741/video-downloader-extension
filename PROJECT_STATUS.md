@@ -372,7 +372,7 @@ GET watch 頁（收 cookies）→ visitorData（452 字元）→ POST visionos i
 1. main-hook relay ＋ `visitorData`（ytcfg VISITOR_DATA）。
 2. `fetchYtVisionosResponse()` — content script 同源 POST innertube（VISIONOS context、credentials include、X-YouTube-Client-Name/Version/Visitor-Id）。
 3. `trySolveSignatureCipher` 新順序：page plain-url harvest → **visionos POST**（15s 節流；失敗 15s 重試）→ cipher solver。
-4. `harvestYtPlainUrls()` — best video＋best audio 各一卡（pruneYtStreams 同 tag 會刪舊卡），runner-up 各 2 條進 pool 當种子。
+4. `harvestYtPlainUrls()` — best video＋best audio 各一卡（pruneYtStreams 同 tag 會刪舊卡），runner-up 各 2 條進 pool 當種子。
 5. `manifest.googlevideo.com` 守衛（ytPlainUrlFormats ＋ addYtStreamUrl）。
 6. muxIntoSingle 三個 null 路徑加 diag `mse-mux-null`（why: kind/moov/trak）。
 7. fallback 命名 `_video.mp4`／`_audio.mp4`（取代 `_1/_2`）。
@@ -424,7 +424,7 @@ Reload 外掛 → F5 → 播 10–30 秒 → VID/AUD 卡應直接出現（diag `
 - AUD 卡 `yt-stream-fetched {bytes:12072337, via:"sw"}` — **完整檔、不用先播**、進度條正常。
 - 12,072,337 B＝itag 251（opus ~11.4min）**完整音軌**，不是碎片。
 
-### Bug #1：VID 卡蒸發（本轮主菜）
+### Bug #1：VID 卡蒸發（本輪主菜）
 
 visionos URL 的 query 全帶 **`ms=aub,rdu`**（音訊、影片、全部格式都嘛）：
 
@@ -977,7 +977,7 @@ kantv 重下：`hls-rebase {segments:778, rebased:654}` → `hls-remux {mp4Bytes
   - **stbl 全空殼**：stts/stsc/stsz/stco 全 ne=0（mux.js 風格 — 樣本表只在 trun）
   - trun video：du 3750×73,478／3000×1,516／5250×3／1500×2 — **Σ=280,109,250 ticks=3,112.325s 與 ffprobe 分毫不差**（混幀率：24＋30fps 多源 rip 痕跡）
   - **du=0 零個** → trun 推導 DTS 嚴格單調；cts_offset×58,607（B-frame）；avcC 50B 合法（High@L4.0、SPS 27B）
-  - 首轮 audit 讀錯偏移教訓：stts ne 在 +12 非 +16／trun ver/flags 在 +8/+9 非 +12（off-by-4 家族）
+  - 首輪 audit 讀錯偏移教訓：stts ne 在 +12 非 +16／trun ver/flags 在 +8/+9 非 +12（off-by-4 家族）
 - **h264_mp4toannexb roundtrip**：606,171,499 B annexb、ffprobe ✓；304 條等值 dts warning（源在 ffmpeg 端、容器時序乾淨）
 - **⭐Chrome headless（與 user Mac Chrome 同解碼器家族）**：canPlayType "maybe"／rs=4／duration 3112.574／1920×1080／seek 60→62.87 playing／seek 1500→1502.93 playing
 - **⭐截圖 vision**：t≈1503 真實畫面（海邊崖坡、兩人坐草地、海面陽光反射柱）≡ 離線 fr1500 同景 — **檔案在 Chrome 可播**
@@ -1254,3 +1254,78 @@ audio:true, 101,102}` 即此路 → T3 主查對象。
 - T3 範圍修正：X 主要走 SEG/segGroup 卡層＋HLS master（影音分離 renditions）；
   MSE blob 路為第二線
 - ㄚ爺三觀察：kantv 有影有聲 ✅（沒縮圖＝UI）、x＝卡片層法證鏈、yt 沒問題 ✅
+
+---
+## 之二十一 — Task 4 輸出驗證器：verify.js＋五道存檔閘門（v1.1.19・2026-12-16）
+
+### 動機（rule #7 現行犯）
+
+diag #20：X segGroup uuid 分支只抓 Object.values(segs)（segCount:1）→ 48,844 B 純音訊
+fragment（styp+moof・無 ftyp 無 moov）存成 .mp4＋toast「已下載整片」＋id=1401 complete。
+下載 complete ≠ 影音完整 — Task 4 規格八項：MP4 可解析／Video Track／Video Codec／影像
+尺寸／Duration>0／Audio（若存在）有效／影音時間軸合理／檔案完整性 → 驗證失敗不得標記成功。
+
+### verify.js（228 行・純 DataView box walker・無 DOM）
+
+- `verifyMp4(bytes, opts)` → `{ tier: "ok"|"warn"|"fail", reasons: [...], info: {...} }`
+- 八道檢查：ftyp 存在／moov＋trak＋hdlr 齊全／stsd codec 白名單（VIDEO 14・AUDIO 8）／
+  tkhd 寬高有效／mvhd＋mdhd duration>0／stsz＋stco Σsizes 對帳／A/V duration delta／
+  Σsizes vs 檔案大小
+- `opts.expectVideo === false` → audio-only 合法交付（第二道變「至少一軌」、時間軸比較跳過）
+- 出口：`root.verifyMp4`＋module.exports — content-script 同 world bare reference、node 可測
+- tools/v4-test.cjs corpus harness
+
+### corpus 5/5（3.83s・node --max-old-space-size=4096）
+
+| 標本 | 大小 | 結果 |
+|---|---|---|
+| full_stbl.mp4（kantv golden）| 658,161,673 | **OK** — avc1 1920×1080／mp4a 48k・avDelta 0.249s・Σsizes 656,692,504 == mdat |
+| full_rebase2.mp4 | 659,136,052 | FAIL×3 — stsz 空／duration unknown／fragment-driven |
+| x_aud.m4s（X 偽成功標本・curl 實取）| 48,844 | FAIL — no ftyp／no moov (fragment-only) ← **rule #7 現行犯被閘死** |
+| v4_trunc.mp4（1MB 切首）| 1,048,576 | FAIL — box chain 24/1,048,576 |
+| v4_zero.mp4 | 0 | FAIL — too small |
+
+### 接線兩跌・零寫入對帳 ×2
+
+1. **第一跌**：`AssertionError: ('G1', 0)` — G1 錨點取自舊地圖註記的幽靈事件名
+   `mse-mux-saved`（全檔 0 命中；實際 mse-mux 系列只有 null/trackid/trex/ok/failed）。
+   non-ASCII dash 全檔掃描排除藏字元（EM DASH×41＋MINUS×3 全在註解）。write 在 assert 後 → 零寫入。
+2. **第二跌**：`StopIteration` — G4 探索條件假設 `let w;` 存在，實際 picker 路是
+   `const fh = await window.showSaveFilePicker(...)`（YT 區巢深 8 空格、非記憶中的 2 空格）。
+   全部 edits 留在記憶體、apply 前炸 → 再次零寫入（git diff 空證實）。
+3. **教訓**：錨點一律由檔案自身 slice（行號＋內容雙斷言）；repr 先行；YT 區全貌
+   2660-2810 dump 後才定案。
+
+### 五道閘門（v1.1.19・saveBlob 全圖 9 呼叫點 → 5 閘＋2 豁免）
+
+- **W0** @1614 前插 `verifyGate(blob, filename, tag, expectVideo)` helper：非 MP4 系檔名
+  （`/\.(mp4|m4v|m4a)$/i` 白名單）→ tier "skip" 放行＋diag verify-skip；verifier crash →
+  catch → tier "warn" 永不擋（rule #5：never worse than no gate）
+- **G1** mse-mux（downloadMse 合併檔・expectVideo true — mux 必要 v+a・.webm 自動 skip）
+- **G2** per-track（forEach→for 迴圈・expectVideo＝`suffix !== "_audio"`・blocked 逐軌
+  toast・summary toast 改 savedN／tracks.length）
+- **G3** seg-group（.then→async・strict true・blocked 另記 diag segments-blocked）
+- **G5** hls（.then→async・`!r.streamed && r.blob` 分支才閘）
+- **GY** yt-stream **三合一 hoisted**：picker／anchor／base64 handoff 三路由共用一道閘
+  （@2738 BIG 定義後）— body 只驗一次；blocked → toast+return（finally 清 progress）；
+  閘的 await 若吃掉 picker transient activation → 既有 catch 降級錨點路（注釋 @2727-2735
+  白紙黑字：activation 在多秒 fetch 間就會過期）
+- 豁免：@163 diag 文字匯出／@2628 m3u8 匯出（非 MP4 系檔名）
+- **v1 gap**：①@2798 direct URL → background chrome.downloads（檔案化・content 閘不到）
+  ②@1457 downloadHls streamed picker 路（邊串邊寫・v1 不閘）
+
+### 新發現：downloadSegmentsFull 無 x2Post
+
+x2Post 只存在 downloadHls（@1568 remux／@1582 raw）；downloadSegmentsFull（@2397-2441）
+兩個 return 都是裸串接 → X segGroup m4s 補齊產出恆 fragment-only（無 moov）→ G3 必擋。
+**這正是 rule #7 要行為**：偽成功不再靜默落盤、附原因擋下；真修法屬 Task 3（X 卡層／
+MSE 路）。Kantv 走 downloadHls→remux→x2Post 產出合法 progressive mp4 → G5 過。
+
+### 驗證
+
+- node --check content.js／verify.js rc=0・manifest JSON parse OK
+- grep verifyGate=6（1 def＋5 calls）・await verifyGate=5
+- git diff：+81/−15・content.js 3,222→3,287 行（wc -l）
+- manifest：v1.1.19・content_scripts ② `["vendor/mux.min.js","x2patch.js","verify.js","content.js"]`
+- trap scan：五檔（trap_scan.py 只吃 md/json 附檔名；js/cjs 用同一 TRAP class inline 掃）
+- 待 live：YT／KanTV／X 三站回歸（Task 5 前哨）— X segGroup 應見「驗證未過・未存檔」
