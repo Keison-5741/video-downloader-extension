@@ -850,3 +850,43 @@ SEG 群組 → 有 HLS 或 VID 卡時隱藏
 - kantv：只剩 **1 張 HLS 卡** → 點 → `download-click {kind:"hls"}` → `hls-loaded {778}` → `hls-remux {mp4Bytes, ms}` → `hls-saved {….mp4}` → toast「已下載整片 ….mp4」
 - YouTube：只剩 **1 張 VID 卡** → 點 → companion mux 單檔（同 diag #11 鏈）
 - Toolbar：左 ⚙ ↻ 🗑｜右 🧹 📋 📌 ?
+
+## 第三輪半之十三（2026-12-16）：diag #14 → one-best-card 雙頁驗收 ＋ kantv remux「只有聲音」雙殺（v1.1.15）
+
+### diag #14（44 條）— v1.1.14 實機驗收 ✅ ＋ 一條新蟲
+
+- **one-best-card 兩頁同時**：YT `download-click {tag:"VID"}`（AUD 已藏）、kantv `download-click {tag:"HLS"}`（SEG＋blob 已藏）— items 線仍三張全在（隱藏≠移除 ✓）
+- **YT 全鏈**：299＋companion 140 → `mse-mux-ok {107,953,636}` → anchor-saved → id 1361，**使用者實播透過** ✓（`yt-stream-downloaded` @2609 是 pre-mux diag，非雙存檔）
+- **kantv remux 首航**：778 段、**3.96 秒**（比預估快一個數量級）、659,130,653 B mp4、id 1362
+- 🐛 **USER：「yt 的 mp4 可以看，kantv 只有聲音沒影像」** — 659 MB vs TS 683 MB → video 資料在檔裡 → 時序/NAL 問題，不是缺軌
+- 觀察：YT 頁 itag 18 capture 兩次（WEB、sparams 微差）→ 可能三張 VID 卡 — 用戶沒回報，future 可收斂「最高品質一張」
+
+### 離線重現（repro-shift.cjs — content.js 逐字抽取、6 段真 kantv segments）
+
+| 實驗 | 結果 |
+|---|---|
+| 逐段 firstPesPts | 1.483→6.650→10.358→14.567→18.650→21.983 s — **差值==EXTINF 完全吻合** → kantv PTS 是連續的 |
+| FP 掃描（`00 00 01`@payload、PUSI=0） | seg4=1、其餘=0 |
+| Transmux raw | h264 **25.500 s** ＋ aac 25.513 s ✓ |
+| Transmux shifted | h264 **46.000 s** ❗ — video 時序 2 倍 |
+
+**雙殺機制**
+
+1. **雙重 offset**：kantv PTS 本來就連續；cumulative shift 再疊一層 Σ EXTINF → seg6 delta 20.5 s → 25.5 s 變 46 s；778 段 ≈ 2 倍 103 分鐘 → video 幀間距 2 倍 → 播放器渲染成「沒影像」；音軌較短勉強正常
+2. **PUSI 漏網誤判**：mid-PES 套件 payload 開頭恰好是 NAL 邊界 `00 00 01` → 被當 PES header → flags 從 NAL 字節讀 → 5–10 bytes video payload 被改寫成 PTS/DTS → NAL 破壞（seg4 實證 FP=1；AAC 無 start code → 存活）— 之前 shifted 的 aac `decode_pce` 錯誤就是 seg4 FP 打在音軌 PES 上
+3. **spike 為什麼全綠**：spike 餵的是 **raw**（沒 shift）、production 餵的是 **shifted** — 兩條輸入
+
+### v1.1.15 — 兩刀
+
+| 刀 | 位置 | 修法 |
+|---|---|---|
+| 1 | `shiftTsTimestamps` | **PUSI 門**（`out[p+1] & 0x40`）＋strict bounds（header＋PTS＋DTS 須落包內）— 誤判歸零；seg4 diff 1031→1022、shifted 音軌 25.491→25.513 s |
+| 2 | `downloadHls` blob 路徑 | **連續性門**：`firstPesPts(seg0/seg1)` 差值 vs EXTINF₀（±25%）→ 連續（kantv）跳過整個 shift → remux/fallback 吃 raw（spike 實證輸入）；reset 型 origin（差值≈0）照常 shift |
+
+- 新 `firstPesPts()` helper：段內第一個 PES 時戳
+- 驗證：kantv → `continuous=true` → raw → **25.500/25.513 s** ✓
+- FSA 路徑（`applyTsShift`）維持無條件 shift — ISOLATED world 死路（showSaveFilePicker falsy，diag #13 實證）
+
+### 實機測試（diag #15）
+
+kantv 重下：expect `hls-remux {segments:778, mp4Bytes:~659 MB}` → `.mp4` → **影像＋聲音俱在**（ffprobe：h264＋aac、時長 ≈103 分鐘非 2 倍）

@@ -1306,6 +1306,25 @@
     bytes[off + 3] = Math.floor(v / 128) % 256;
     bytes[off + 4] = ((v % 128) << 1) | 1;
   }
+  function firstPesPts(bytes) {
+    // v1.1.15: first PES timestamp (90kHz ticks) of a segment, null if none.
+    // Used by the continuity gate in downloadHls — see there.
+    for (let p = 0; p + 188 <= bytes.length; p += 188) {
+      if (bytes[p] !== 0x47) continue;
+      if (!(bytes[p + 1] & 0x40)) continue; // PUSI packets only
+      const afc = (bytes[p + 3] >> 4) & 3;
+      if (afc !== 1 && afc !== 3) continue;
+      const off = p + 4 + (afc === 3 ? 1 + bytes[p + 4] : 0);
+      if (off + 14 > p + 188) continue;
+      if (bytes[off] !== 0 || bytes[off + 1] !== 0 || bytes[off + 2] !== 1) continue;
+      const flags = bytes[off + 7] || 0;
+      if (flags & 0x80) {
+        const pts = readTsTs(bytes, off + 9);
+        if (pts != null) return pts;
+      }
+    }
+    return null;
+  }
   function shiftTsTimestamps(bytes, deltaTicks) {
     // deltaTicks: 90kHz ticks to add to PTS/DTS/PCR of every packet.
     if (!deltaTicks) return bytes;
@@ -1333,10 +1352,18 @@
         off += 1 + afl;
       }
       if (afc === 1 || afc === 3) {
+        // v1.1.15: PUSI gate + strict bounds. A mid-PES packet whose payload
+        // happens to start with an Annex-B start code (00 00 01 — common for
+        // H.264 NAL boundaries) used to be mistaken for a PES header: flags
+        // came from NAL payload and 5-10 video bytes got rewritten as
+        // PTS/DTS → corrupted NALs (repro: 1 FP per ~6 kantv segments; AAC
+        // has no start codes → audio survived, video died).
+        if (!(out[p + 1] & 0x40)) continue;
         if (off + 9 > p + 188) continue;
         if (out[off] !== 0 || out[off + 1] !== 0 || out[off + 2] !== 1) continue;
         const flags = out[off + 7] || 0;
         const hasPts = flags & 0x80, hasDts = flags & 0x40;
+        if (off + 9 + (hasPts ? 5 : 0) + (hasDts ? 5 : 0) > p + 188) continue;
         let hdr = off + 9;
         if (hasPts) {
           const pts = readTsTs(out, hdr);
@@ -1452,13 +1479,27 @@
         if (doneCount % 100 === 0) diag("hls-progress", { done: doneCount, total: n, bytes: totalBytes });
       });
       // Blob fallback: apply shifts in playlist order after ordered fetch.
+      // v1.1.15 continuity gate: kantv segments carry CONTINUOUS PTS across
+      // the playlist (seg1.firstPTS − seg0.firstPTS == EXTINF₀ exactly). The
+      // unconditional cumulative shift then double-offsets the timeline —
+      // repro: 6 segments 25.5s → video reported 46s (audio fine) → player
+      // shows sound only. Detect continuous (delta within 25% of EXTINF₀)
+      // and skip the shift entirely; remux/fallback then get the raw
+      // (spike-proven) input. Reset-type origins (delta ≈ 0) still shift.
       if (isTs) {
-        let acc = 0;
-        for (let i = 0; i < n; i++) {
-          if (acc && segParts[i]) segParts[i] = shiftTsTimestamps(segParts[i], acc);
-          acc += Math.round(((segs[i] && segs[i].duration) || 0) * TS_PCR_HZ);
+        const p0 = firstPesPts(segParts[0]);
+        const p1 = n > 1 ? firstPesPts(segParts[1]) : null;
+        const d0 = Math.round(((segs[0] && segs[0].duration) || 0) * TS_PCR_HZ);
+        const continuous = p0 != null && p1 != null && d0 > 0 &&
+          Math.abs((p1 - p0) - d0) <= d0 * 0.25;
+        if (!continuous) {
+          let acc = 0;
+          for (let i = 0; i < n; i++) {
+            if (acc && segParts[i]) segParts[i] = shiftTsTimestamps(segParts[i], acc);
+            acc += Math.round(((segs[i] && segs[i].duration) || 0) * TS_PCR_HZ);
+          }
+          tsOffsetTicks = acc;
         }
-        tsOffsetTicks = acc;
       }
     } catch (e) {
       if (writer) { try { await writer.abort(); } catch (_) {} }
