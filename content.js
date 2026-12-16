@@ -2362,6 +2362,23 @@
     controllers.forEach((c) => { try { c.abort(); aborted++; } catch (e) {} });
     diag("download-cancel-requested", { kind: item && item.kind, global: !!activeAbort, aborted });
     toast(aborted ? "正在取消下載…" : "找不到正在進行的下載（可能已完成）", !aborted);
+    // v1.1.12 route-window cancel: when the routed HLS operation never
+    // started (maybeLoadVariants in flight/hung, or a blocked re-entry),
+    // abort() is a no-op and no finally() will ever clear the UI — the
+    // bar hangs at 0% forever (diag #12). Force-clear ONLY that window:
+    // the route marks its origin card (_alsoDownloading) and the partner
+    // HLS card lacks _downloading. Kill the bar now, release the guard,
+    // consume the ticket. When the operation IS running, its own finally
+    // clears idempotently — don't touch it.
+    if (aborted) {
+      const origin = item && item._alsoDownloading ? item
+        : (item && item._mirrorTo && item._mirrorTo._alsoDownloading ? item._mirrorTo : null);
+      const partner = origin ? items.find((i) => i !== origin && i._mirrorTo === origin) : null;
+      if (origin && partner && !partner._downloading) {
+        for (const it2 of [origin, partner]) { it2._routeAc = null; clearProgress(it2); }
+        if (activeAbort && controllers.has(activeAbort)) activeAbort = null;
+      }
+    }
   }
   function showProgressRow(item) {
     item._downloading = true;
@@ -2399,7 +2416,15 @@
     // one-shot signed URL. Suggest cancel-first instead.
     if (activeAbort) {
       const owner = items.find((i) => i._abort === activeAbort);
-      if (owner && owner !== item) {
+      // v1.1.12 route re-entry: the via-HLS branch below creates the
+      // controller, tickets the HLS card (_routeAc) and re-clicks its
+      // button; that handler awaits maybeLoadVariants (~1 s of network)
+      // and THEN calls startDownload(hls) again. The re-entry IS the same
+      // download — let it through (the hls branch consumes the ticket).
+      // Diag #12 (kantv.app): without this the route blocked on its own
+      // busy guard and the blob card hung at 0% forever.
+      const reentry = !!item._routeAc && item._routeAc === activeAbort;
+      if (owner && owner !== item && !reentry) {
         toast("已有下載進行中，請先按「✕ 取消」結束後再下載另一張卡。", true);
         diag("download-blocked-busy", { owner: owner.kind || owner.tag, want: item.kind || item.tag });
         return;
@@ -2424,6 +2449,7 @@
         if (!hls._abort) hls._abort = ac;
         activeAbort = ac;
         setProgress(item, 0, "下載中 0%（經 HLS 清單整片下載）");
+        hls._routeAc = ac;  // one-shot route ticket for the re-entry (v1.1.12)
         if (hls._btn) hls._btn.click();
         else startDownload(hls);
         return;
@@ -2484,10 +2510,15 @@
       }
       if (item._btn) item._btn.disabled = true;
       item._downloading = true;
-      // Reuse the controller created by the routing branch when this HLS
-      // download came from a mirror card, so a cancel clicked during the
-      // playlist fetch already received the signal.
-      const ac = item._abort || new AbortController();
+      // v1.1.12: reuse the controller created by the via-HLS route when
+      // this entry carries its live ticket — a cancel clicked during the
+      // playlist fetch must already abort it (a late re-entry then dies
+      // at downloadHls's first throwIfAborted). A genuine fresh click
+      // (ticket gone, or a stale aborted controller left by a cancelled
+      // route window) gets a new one.
+      const routeAc = item._routeAc && (item._routeAc === activeAbort || item._routeAc.signal.aborted) ? item._routeAc : null;
+      item._routeAc = null;
+      const ac = routeAc || new AbortController();
       item._abort = ac;
       activeAbort = ac;
       setProgress(item, 0, "下載中 0%");
