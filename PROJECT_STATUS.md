@@ -1233,7 +1233,7 @@ X player 真實結構（code×log 互證）：
 4. **HLS 標題去重 collapse** @308：v1.1.13 去重以標題為鍵 → X 八張 master 同（破）標題 →
    收斂成一張 HLS 卡
 5. **SEG 潮擠出 HLS 卡** @311/@964：皆 unshift＋MAX_ITEMS=30 尾端截斷 → 最老的 HLS 卡
-   被挤出（items 30＝SEG22＋blob8・零 HLS）
+   被擠出（items 30＝SEG22＋blob8・零 HLS）
 6. **uuid 分支偽成功** @2408：段名無數字編號 → 只下已攔截段 → segCount:1 →
    48,844 B 純音訊存成 .mp4＋toast「已下載整片」— **rule #7 現行犯**
    （download-click 08:48:43 → segments-saved 48,844 → id=1401 USER_CANCELED）
