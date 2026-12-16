@@ -951,3 +951,44 @@ kantv 重下：`hls-rebase {segments:778, rebased:654}` → `hls-remux {mp4Bytes
 - diag items 行：hidden 標記＋(N/M shown)
 - 刪 `yt-stream-downloaded` 冗餘線
 - manifest 1.1.17
+
+---
+
+## 之十六 — diag #17：YT 五連 ✅／kantv 雙趟／只有聲音第二根因調查／tag:null 閉環（2026-12-16）
+
+### diag #17 總覽
+- Export 03:51:29.556Z／41 條／kantv 頁（我們的藍調時光 第07集）／items 行 `hls | blob`（無 hidden 標記 → **user 跑的是 v1.1.16、還沒 reload**）
+- YT：03:48:42 click VID → 105,456,567＋companion 2,497,845 → mux 107,953,636 → anchor-saved → **id 1374 complete** — 五連 ✅（`yt-stream-downloaded` 線還在＝v1.1.16 _proof_）
+- kantv pass 1：03:49:00 click（tag:HLS，index.m3u8）→ 778 段 → rebase {654, 1.483} → remux {683,683,620→659,136,052, 4153ms} → id 1375 complete 03:50:02
+- kantv pass 2：03:50:31 click（**tag:null**）→ 同值 → id 1376 complete 03:51:23
+- **659,136,052 ×2（production）＋離線 full_rebase／full_rebase2 ＝四重 byte-identical** — mux.js 確定性釘死
+
+### tag:null 閉環（🗑 clear → poll 重建）
+- `.tag` 寫入點全掃描：僅 898（yt-stream）／939（addCapturedUrl HLS）／946（FULL）— 無其他 mutator（splice 僅 ytStream、clear 僅清空、Object.assign 僅 settings）
+- **@2837 `clear`：`items = []; render()` — 清的是列表、不是 log** → 4 秒 poll 的 scanNetwork 用 makeItem 重建 → **出生即無 tag**（addCapturedUrl 不再 fired）
+- user 兩趟之間按了 🗑 → tagless 卡出生 → 第二點 tag:null ✓
+- **同一刀解釋 #17 無 SEG 卡**：SEG 靠 pass 1 的即時 .ts capture 出生 → 被清 → poll 重建不會生 SEG
+- mixed.m3u8 從未獨立成卡：title dedup @307（同 h1 title）折進 index 卡 → **「index＋mixed 雙清單」之說是誤讀** — 兩次點的同一支 index.m3u8
+
+### 只有聲音・第二根因調查（根因一＝DISC×mux.js 已於 v1.1.16 修；此根因在「檔案→播放器」之間）
+- **離線第四跑**：kall/ 重抓 778 段（683,683,620）→ full.cjs rebase → 659,136,052 ✓
+- **ffprobe**：video 3,112.325s／audio 3,112.574s／High@L4.0 1920×1080 yuv420p／24fps
+- **box audit**：ftyp@24＋moov@1113（mvhd＋2 traks＋mvex；mvhd/tkhd/mdhd dur 全 0xFFFFFFFF）＋MOOF#1 audio（track 257、145,899×du1024、tfdt 2976）＋mdat 50MB＋MOOF#2 video（track 256、74,999、tfdt 0）＋mdat 606MB
+  - **stbl 全空殼**：stts/stsc/stsz/stco 全 ne=0（mux.js 風格 — 樣本表只在 trun）
+  - trun video：du 3750×73,478／3000×1,516／5250×3／1500×2 — **Σ=280,109,250 ticks=3,112.325s 與 ffprobe 分毫不差**（混幀率：24＋30fps 多源 rip 痕跡）
+  - **du=0 零個** → trun 推導 DTS 嚴格單調；cts_offset×58,607（B-frame）；avcC 50B 合法（High@L4.0、SPS 27B）
+  - 首轮 audit 讀錯偏移教訓：stts ne 在 +12 非 +16／trun ver/flags 在 +8/+9 非 +12（off-by-4 家族）
+- **h264_mp4toannexb roundtrip**：606,171,499 B annexb、ffprobe ✓；304 條等值 dts warning（源在 ffmpeg 端、容器時序乾淨）
+- **⭐Chrome headless（與 user Mac Chrome 同解碼器家族）**：canPlayType "maybe"／rs=4／duration 3112.574／1920×1080／seek 60→62.87 playing／seek 1500→1502.93 playing
+- **⭐截圖 vision**：t≈1503 真實畫面（海邊崖坡、兩人坐草地、海面陽光反射柱）≡ 離線 fr1500 同景 — **檔案在 Chrome 可播**
+- **⭐結構對比（決定性線索）**：同一播放器、兩顆檔、一顆會放一顆只有聲音 —
+  - YT mp4（107MB ✓）：`muxIntoSingle` @1743 合併 googlevideo 原始 moov＋**stco/stbl patch**（@1914/1930）→ **stbl 完整**
+  - kantv mp4（659MB ✗）：mux.js Transmuxer → **stbl 空殼、純 trun fMP4**（stsd compressor="js-contrib-hls"）
+- **主假說：user 的播放器信 stbl（QuickTime 系）→ video 軌看似空 → 只剩聲音**
+- **假說破洞**：audio 軌 stbl 同樣空卻有聲音 → 播放器有讀 trun → **待 user 回報**：① 用什麼播放器？② 把 mp4 拖進 Chrome 分頁測試 ③ `ls -l` 確認 659,136,052
+- **修法預演**：播放器確認為真 → content.js 後處理：從 trun 填 stbl（stsz/stts/stsc/stco、two-pass layout）＋真實 durations → 檔案形態＝一般 mp4 → 全播放器相容（muxIntoSingle 的 patch 程式碼即現成模板）
+
+### v1.1.17  Field 狀態
+- user 還沒 reload（yt-stream-downloaded 存在＋items 行無 hidden 標記）→ **第三方兩點最佳化建議其實都已實作**：
+  - blob 隱藏：v1.1.14 isHiddenCard 規則 2 已有 — diag items 行全列是設計（hidden≠移除）→ 把 diag 行讀成 UI 狀態（與 #16 同誤讀）→ v1.1.17 hidden 標記＋(N/M shown) 即解
+  - 雙清單：非 index＋mixed 雙卡 — mixed 被 title dedup 折掉；第二張卡＝🗑 重建的 tagless 卡
