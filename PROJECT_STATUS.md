@@ -992,3 +992,65 @@ kantv 重下：`hls-rebase {segments:778, rebased:654}` → `hls-remux {mp4Bytes
 - user 還沒 reload（yt-stream-downloaded 存在＋items 行無 hidden 標記）→ **第三方兩點最佳化建議其實都已實作**：
   - blob 隱藏：v1.1.14 isHiddenCard 規則 2 已有 — diag items 行全列是設計（hidden≠移除）→ 把 diag 行讀成 UI 狀態（與 #16 同誤讀）→ v1.1.17 hidden 標記＋(N/M shown) 即解
   - 雙清單：非 index＋mixed 雙卡 — mixed 被 title dedup 折掉；第二張卡＝🗑 重建的 tagless 卡
+
+---
+
+## 之十七 — diag #18：kantv 只有聲音・根因三定讞／VLC source 級證據鏈／X2′ 閉環（2026-12-16）
+
+### diag #18 ＋ message.txt 總覽
+- Export 05:09:52.590Z／93 條／items 行 `blob hidden | SEG SEGx27 hidden | HLS (1/3 shown)` — **v1.1.17 hidden 標記實機生效** ✅
+- YT 六連：03:48:42 click VID → 105,456,567＋companion 2,497,845 → 107,953,636 → **id 1374**
+- kantv 第三趟：03:49:00.513 tag:HLS → hls-loaded 778 段 → rebase {654, 1.483} → remux {683,683,620 → 659,136,052} → **id 1381**
+- message.txt 尾段＝X.com fMP4 HLS 三問題（見章末「X.com 待解」）
+
+### 使用者答案：VLC（之十六 @988「待回報①什麼播放器」閉環）
+- 659,136,052 B 在 VLC：**只有聲音** → hms-nuc 裝 vlc 3.0.20-3build6 重現
+- stbl walk：TRAK0/1 stbl 五件套空殼（stsd 188/91＋stts/stsc/stsz/stco 全 ne=0）＋trex (256,1,0,0,0x10001)／(257,1,0,0,0x10000)
+
+### VLC 三模式對照（demux log＝判準）
+- **A choked（full_rebase2 原檔）**：adding track ×2 → probing → Fragmented → codec (h264) started → faad zero sample → **buffer deadlock prevented** → killing h264/mp4a ×2
+- **B ignored（stblfill 第一版重建）**：全樹讀到（stsd/stts/ctts/stsc/stsz/stco）→ **ignoring track ×2** → no track selected → EOF
+- **C good（ctrl_frag ffmpeg 單 moof 交錯控制組）**：adding ×2 → Fragmented → started → 乾淨 6s，killing＝例行關檔
+
+### 根因三定讞：flat moof ＋ DemuxFrag flood
+- **VLC mp4.c @1098-1137**：mvex 存在 → 無 mehd/sidx → **ProbeFragments** 往 moov 後探到 moof → b_fragmented=true → **pf_demux = DemuxFrag（trun 驅動，stbl 只用於 TrackSetup）**
+- **moof_a 裝整條音軌**（145,899 samples／3,112s）→ es flood → deadlock → h264 餓死 → killing ×2 → **只有聲音**
+- ctrl_frag（單 moof 含雙軌交錯）→ 無 deadlock ✓ — **唯一結構差異＝交錯性**
+- **YT 為什麼有影**：muxIntoSingle @1743 "interleave by moof order"＋雙 trak 克隆＋mvex/trex 克隆（@1961 註解直接引用 mov.c:5278！！！）
+- 之十六主假說（播放器信 stbl）修正：VLC 兩顆檔都讀 trun — 差異在**模式選擇**（mvex → DemuxFrag → flood）；stbl 填補是讓 VLC 走正常模式的手段
+
+### Source 級三連刀（stblfill.py 13,556 → 13,780 B）
+1. **TrackSetup @3378 early-return**：`case ATOM_vide: 需要 mdia/minf/vmhd`／`soun: 需要 smhd`（否則 b_ok 留 false，@3653 才設 true）→ 第一版重建 `minf = dinf + stbl` 吞掉 vmhd(20)／smhd(16) → **pre_stbl 修法：非 stbl children 全數原序保留** → 660,604,140（+36B 回魂）→ adding ×2 ✅ — **deadlock 仍在 → 證明根因三在 DemuxFrag 內部、與 stbl 無關**
+2. **拔 mvex** → 660,604,068 → VLC 正常模式 ✅ 無 deadlock ✅ — **ffprobe 炸**：mov_read_tfhd @5140-5149 `if (!trex) return 0`（trex 住在 mvex；warning 被 `-v error` 吞掉）→ found_tfhd=0 → **mov_read_trun @5278 拒收** → header invalid
+3. **⭐X2′ 終態：mvex＋moof 全拔、只留 mdat** → **658,161,673 B** ＝ 24＋1,469,129（moov）＋50,446,010（mdat_a）＋606,246,510（mdat_v）
+   - pay_a=1,469,161／pay_v=51,915,171（stco 直指 mdat payload）
+   - **ffprobe**：h264 3112.325s／74,999 frames＋aac 3112.512s／145,899 samples — 僅 creation-time cosmetic ×1（overread stsc 消失）
+   - **VLC（xvfb＋NVIDIA VDPAU 硬體解碼）**：adding ×2 → **"Received first picture"** → 8s 播放 → EOF → killing → **rc=0** 🎉
+- 音訊時長 3112.574 → 3112.512：stbl 版去掉 tfdt 2976（＝62ms priming 偏移）— 更正確
+
+### trun bit 值定讞（三方 source 對帳）
+- **ffmpeg reader**（mov.c 5442-5445）：DURATION → SIZE → FLAGS → CTS（duration-first、flags-driven）
+- **mux.js writer**：(dur, size, flags, cts)＋flags 0x301（audio 8B）／0xf01（video 16B）— **ISO 標準序、五 bit 全對** → ffmpeg/Chrome/VLC 都讀對（ffprobe duration＝Σfield0/timescale 分毫不差）
+- **ffmpeg writer**（ctrl_frag 0xa05）＝{doff 0x1, fsf 0x4, SIZE 0x200, CTS 0x800} — duration 走 trex default（1024@25600＝25fps）、cts 帶 x264 B-frame jitter
+- **Bit 定讞：0x100=DUR、0x200=SIZE、0x400=FLAGS、0x800=CTS**
+
+### Gate ⑦ 新標準（探針演化）
+- scene filter 四組 control（ctrl ×2、ctrl_frag ×2）全零 PNG → **正式死亡**
+- headless 無 X：vout 鏈 gl→gles2→xcb→fb→terminal `Error opening terminal: unknown` → rc=1 假死（非檔案問題）
+- **新標準：`xvfb-run cvlc --play-and-exit --run-time=8 --verbose=2` → grep "Received first picture"／deadlock／killing ＋ rc=0**
+
+### Production 修法 — 兩條路
+- **A. 交錯路**：kantv 雙軌 → muxIntoSingle（content.js @1743 現成、YT 實證）→ 交錯 moof＋mdat → DemuxFrag 不 flood — 最小 diff／659MB 級＋雙 mux.js instance 未驗
+- **⭐B. X2′ port 路（傾向）**：stblfill 移植 JS 做 remux 後 patch — trun 解析 → stbl 回填 → minf 保留 → 拔 mvex/moof → 拷 mdat — ~200 行／離線全證／plain mp4 通用＋stco index seek 穩
+- 七項 Gate 複驗：①ffprobe 零 warning ②volumedetect ③count_packets ④null rc=0 ⑤boxwalk ⑥duration 對帳 ⑦xvfb first picture
+
+### X.com 待解（message.txt 三問題）
+- ① 雙軌 master 未配對混流：hls-loaded 20 段直接 hls-blob-ready（.m4s＋#EXT-X-MAP 需 master 配對；3.04MB 零片段檔）
+- ② SEG 群組誤判：動態區間路徑被當獨立群組＋48.5KB 孤段（video.twimg.com／.m4s 應完全依賴 master）
+- ③ 標題＝無障礙字串（"To view keyboard shortcuts, press question mark…"）→ mediaTitle @237 需 tweet selector＋fallback
+- 待讀錨點：addCapturedUrl SEG group @950-969／segments-full-start 分支／mediaTitle @237
+
+### Scratch 檔案（~3.3GB 待清）
+- **full_stbl.mp4 658,161,673（X2′ 驗證產物）**／full_rebase2.mp4 659,136,052／kall/ 778 段 683,683,620
+- stblfill.py（294 行）／debug_trun.py／ctrl_frag.mp4／ctrl.mp4／boxwalk.js／full.cjs／pts-scan.cjs
+- /tmp：vlc_mp4.c（VLC 3.0.x demuxer 5,239 行）／mov.c（ffmpeg demuxer）／vlc1-13.log
