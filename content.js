@@ -1408,6 +1408,25 @@
     });
   }
 
+  // ---- X2' post-patch (Task 2): flat-moof fMP4 (mux.js remux output or raw
+  // init+segment concat) -> progressive MP4: stbl backfilled from trun tables,
+  // moof/mvex dropped, mdat payloads kept. Offline-proven byte-identical to the
+  // Python authority (stblfill.py) on the 659 MB kantv capture (sha256
+  // f47f5e05...). Any failure -> diag + original blob: never worse than no patch.
+  async function x2Post(blob, tag) {
+    try {
+      if (typeof X2Patch !== "function") throw new Error("X2Patch not loaded");
+      const t0 = Date.now();
+      const src = new Uint8Array(await blob.arrayBuffer());
+      const out = X2Patch(src);
+      diag("x2-post", { tag, inBytes: src.length, outBytes: out.length, ms: Date.now() - t0 });
+      return new Blob([out], { type: "video/mp4" });
+    } catch (e) {
+      diag("x2-post-fail", { tag, error: String((e && e.message) || e) });
+      return blob;
+    }
+  }
+
   async function downloadHls(item, quality, onProgress, signal) {
     throwIfAborted(signal);
     const playlist = await Promise.race([loadHls(item, quality), abortRace(signal)]);
@@ -1546,7 +1565,7 @@
         for (let i = 0; i < n; i++) tr.push(segParts[i] instanceof Uint8Array ? segParts[i] : new Uint8Array(segParts[i]));
         tr.flush();
         if (initDone && chunks.length > 1) {
-          const mp4 = new Blob(chunks, { type: "video/mp4" });
+          const mp4 = await x2Post(new Blob(chunks, { type: "video/mp4" }), "remux");
           diag("hls-remux", { segments: n, tsBytes: totalBytes, mp4Bytes: mp4.size, ms: Date.now() - t0 });
           return { blob: mp4, ext: "mp4", mime: "video/mp4", bytes: mp4.size };
         }
@@ -1559,7 +1578,8 @@
       if (!segParts[i]) throw new Error("segment " + (i + 1) + " / " + n + " 下載失敗");
       parts.push(segParts[i]);
     }
-    const blob = new Blob(parts, { type: mime });
+    let blob = new Blob(parts, { type: mime });
+    if (ext === "mp4") blob = await x2Post(blob, "raw"); // fMP4 raw concat -> progressive (X2')
     diag("hls-blob-ready", { segments: n, bytes: blob.size });
     return { blob, ext, mime, bytes: blob.size };
   }

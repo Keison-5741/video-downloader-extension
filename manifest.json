@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Video Downloader",
-  "version": "1.1.17",
+  "version": "1.1.18",
   "description": "Detect and download media (MP4/WebM/HLS) playing on the current page.",
   "permissions": [
     "downloads",
@@ -49,6 +49,7 @@
       ],
       "js": [
         "vendor/mux.min.js",
+        "x2patch.js",
         "content.js"
       ],
       "run_at": "document_idle",

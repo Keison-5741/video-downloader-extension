@@ -1155,3 +1155,51 @@ kantv 重下：`hls-rebase {segments:778, rebased:654}` → `hls-remux {mp4Bytes
 3. **T2 根因已定讞**（之十七）— 修法＝M3 remux 後 X2′ patch（B）或交錯（A）
 4. **T3 證據不完整** — diag #19 X 序列僅 1 條 trackKind 行＋4 個未解釋 ids；需受控重現
 5. 建議順序：**T1✓→T2（X2′ port）→T4（驗證器）→T3（X）→T5（回歸）** — T2 唯一根因鏈完整＋離線全證；T4 接著做可直接拿 T2 當首個驗收對象；T3 最需調查放後
+
+---
+
+## 之十九 — Task 2 修復 KanTV：X2′ JS port 上線（2026-12-16）
+
+### 範圍（work rule #4）
+
+路 B 定案（ㄚ爺拍板「開工」）：mux.js remux 輸出後接 X2′ post-patch —
+flat-moof fMP4 → progressive MP4（stbl 從 trun 回填、moof/mvex 全剝、mdat 原顆保留）。
+新增 `x2patch.js`（292 行、IIFE、root.X2Patch＋module.exports 雙通道匯出）
+＋ `tools/x2-test.cjs`（離線 byte-identity 驗證器）。
+
+### 離線驗證（rule #6）
+
+- 輸入 `full_rebase2.mp4` 659,136,052 B → X2Patch → **658,161,673 B、2.3 s**
+- **cmp BYTE-IDENTICAL** ＋ sha256 `f47f5e05…6c77` 與 stblfill.py 權威產物全等
+- Blob 路整合測試（x2Post 精確形狀）：659,136,052 → 658,161,673、7.5 s
+- ffprobe：h264 1920×1080・74,999 frames・3112.325 s／aac 48 kHz 2ch・145,899 frames・3112.512 s
+
+### 除錯三案（解剖 full_rebase2 抓出，非 log 猜測）
+
+1. **trun flags 陷阱**：kantv 音軌 trun flags=0x301（ISO 無 size bit）但 entry 第二欄
+   就是 AAC frame size（Σ=50,446,002＝mdat payload）— mux.js 的 0x100 行為＝size 非 flags。
+   修法：flags-driven 解析改 stblfill 經驗式（stride solve 8/12/16、sz always @+4、cts @+12 iff stride16）。
+2. **A.mts 未指派** → mvhd dur NaN→0（DataView.setUint32(NaN)=0）：mvhd 迴圈改用 T.mdhd 的 timescale。
+3. **stco 交錯**：firstIsVide ternary 兩顆 trak 吃同值 → 音軌 stco=payV。
+   修法：payOf(A) — 每顆 trak 依自己的 mdat 取 offset。
+
+### 附帶定讞
+
+- tfdt 兩顆皆 ver=1（u64）：audio base=2976（＝0.062 s×48000 aac lead）、video=0；
+  dur=tfdt+Σ 自然復現 stblfill 硬編碼 2976+Σ，零 hardcode
+- tid：256=vide、257=soun（tkhd）— 無交錯，mux.js 把 257 配給音軌
+- 原檔所有 dur=0xFFFFFFFF（mux.js 寫 unknown）→ port 全部重算
+- moov 順序 mvhd+trakV+trakA；輸出順序 ftyp+moov+mdat_a+mdat_v（音先，同 stblfill）
+
+### 接線（content.js 3,202→3,223 行）
+
+- `x2Post(blob, tag)` helper（downloadHls 前）：arrayBuffer→X2Patch→Blob；throw→diag
+  `x2-post-fail`＋回傳原 blob（rule #5：never worse than no patch）
+- remux 路：`await x2Post(new Blob(chunks), "remux")` — mp4Bytes 記 patch 後尺寸
+- raw 路：`ext==="mp4"` 才套（fMP4 拼接→progressive；TS fallback 跳過免 683 MB 白讀）
+- manifest：content_scripts ② 插 x2patch.js（mux.min.js 與 content.js 之間）＋ version **1.1.18**
+- node --check ×2 ＋ json load 全過
+
+### 待驗（Task 5）
+
+ㄚ爺 kantv 實測：只有聲音→有影有聲、3112 s、diag `x2-post {in:659136052, out:658161673}`。
