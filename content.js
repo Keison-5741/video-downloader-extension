@@ -1443,11 +1443,22 @@
     const segParts = new Array(n);
     let doneCount = 0;
     let tsOffsetTicks = 0;
+    // v1.1.16: same per-segment rebase as the blob path below (FSA writer
+    // branch — dead in the ISOLATED world, showSaveFilePicker falsy, but
+    // kept correct so both paths share one timeline strategy).
+    let rebaseAnchor = null, rebaseExpected = 0;
     const applyTsShift = (bytes, seg) => {
       if (!isTs) return bytes;
-      const shifted = tsOffsetTicks ? shiftTsTimestamps(bytes, tsOffsetTicks) : bytes;
-      tsOffsetTicks += Math.round(((seg && seg.duration) || 0) * TS_PCR_HZ);
-      return shifted;
+      const pts = firstPesPts(bytes);
+      if (rebaseAnchor == null) {
+        rebaseAnchor = pts;
+        if (pts != null) rebaseExpected = pts;
+      } else if (rebaseAnchor != null && pts != null && pts !== rebaseExpected) {
+        bytes = shiftTsTimestamps(bytes, rebaseExpected - pts);
+      }
+      rebaseExpected += Math.round(((seg && seg.duration) || 0) * TS_PCR_HZ);
+      tsOffsetTicks = rebaseExpected;
+      return bytes;
     };
     try {
       if (writer) {
@@ -1478,28 +1489,34 @@
         onProgress(++doneCount, n);
         if (doneCount % 100 === 0) diag("hls-progress", { done: doneCount, total: n, bytes: totalBytes });
       });
-      // Blob fallback: apply shifts in playlist order after ordered fetch.
-      // v1.1.15 continuity gate: kantv segments carry CONTINUOUS PTS across
-      // the playlist (seg1.firstPTS − seg0.firstPTS == EXTINF₀ exactly). The
-      // unconditional cumulative shift then double-offsets the timeline —
-      // repro: 6 segments 25.5s → video reported 46s (audio fine) → player
-      // shows sound only. Detect continuous (delta within 25% of EXTINF₀)
-      // and skip the shift entirely; remux/fallback then get the raw
-      // (spike-proven) input. Reset-type origins (delta ≈ 0) still shift.
+      // Blob fallback: timeline repair in playlist order after ordered fetch.
+      // v1.1.16 per-segment REBASE (replaces v1.1.15's continuity gate and
+      // the original cumulative shift): expected_k = pts_0 + Σ EXTINF[0..k-1];
+      // off_k = expected_k − firstPesPts_k; seg0 anchors. Continuous windows
+      // → off≈0 (no double offset); DISCONTINUITY re-bases get pushed back
+      // onto the playlist timeline. Diag #15: kantv is a multi-source rip —
+      // 654/778 segments sit in windows re-based by −499.93s / −16.47s / …;
+      // mux.js has NO discontinuity handling, so raw (or cumulatively
+      // shifted) input explodes the mp4 video timeline (143,182s = 46×,
+      // DTS plateau → player shows sound only). Offline-verified: rebase →
+      // video 3112.325s ≡ audio 3112.574s, 24.1fps, frames at 10/1500/3000s.
       if (isTs) {
-        const p0 = firstPesPts(segParts[0]);
-        const p1 = n > 1 ? firstPesPts(segParts[1]) : null;
-        const d0 = Math.round(((segs[0] && segs[0].duration) || 0) * TS_PCR_HZ);
-        const continuous = p0 != null && p1 != null && d0 > 0 &&
-          Math.abs((p1 - p0) - d0) <= d0 * 0.25;
-        if (!continuous) {
-          let acc = 0;
-          for (let i = 0; i < n; i++) {
-            if (acc && segParts[i]) segParts[i] = shiftTsTimestamps(segParts[i], acc);
-            acc += Math.round(((segs[i] && segs[i].duration) || 0) * TS_PCR_HZ);
+        let anchor = null, expected = 0, rebased = 0;
+        for (let i = 0; i < n; i++) {
+          const pts = segParts[i] ? firstPesPts(segParts[i]) : null;
+          if (i === 0) {
+            anchor = pts;
+            expected = pts != null ? pts : 0;
+          } else {
+            expected += Math.round(((segs[i - 1] && segs[i - 1].duration) || 0) * TS_PCR_HZ);
+            if (anchor != null && pts != null && pts !== expected) {
+              segParts[i] = shiftTsTimestamps(segParts[i], expected - pts);
+              rebased++;
+            }
           }
-          tsOffsetTicks = acc;
         }
+        tsOffsetTicks = expected;
+        diag("hls-rebase", { segments: n, rebased, anchorS: anchor != null ? Math.round(anchor / TS_PCR_HZ * 1000) / 1000 : null });
       }
     } catch (e) {
       if (writer) { try { await writer.abort(); } catch (_) {} }

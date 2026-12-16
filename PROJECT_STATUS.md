@@ -889,4 +889,39 @@ SEG 群組 → 有 HLS 或 VID 卡時隱藏
 
 ### 實機測試（diag #15）
 
-kantv 重下：expect `hls-remux {segments:778, mp4Bytes:~659 MB}` → `.mp4` → **影像＋聲音俱在**（ffprobe：h264＋aac、時長 ≈103 分鐘非 2 倍）
+kantv 重下：expect `hls-remux {segments:778, mp4Bytes:~659 MB}` → `.mp4` → **影像＋聲音俱在**（ffprobe：h264＋aac、時長 ≈52 分鐘（EXTINF 總和 3,112s）非 2 倍）
+
+## 第三輪半之十四（2026-12-16）：diag #15 → 全量重現捉真兇 — kantv 多源拼接 rip ＋ mux.js 零 discontinuity 處理（v1.1.16）
+
+### diag #15（81 條）— v1.1.15 上場還是「只有聲音」
+
+- **時間線**：commit `60a5c96` @ 02:43:45Z → 用戶 kantv click @ 02:45:17Z — **92 秒**
+- **mp4Bytes 差 5,399 B**（659,136,052 vs #14 的 659,130,653，tsBytes 同 683,683,620）→ mux.js deterministic → 輸入不同 → **連續性門有開火、raw 有進 transmuxer**
+- 結果：`hls-remux {778, 659,136,052, ms:5147}` → id 1364 → **USER：還是只有聲音**
+- ⇒ double-offset 是真 bug 但不是唯一兇 — **6 段 spike 掩護了 scale 問題**
+
+### 全量離線重現（778 段全數 curl 落地、683,683,620 B ≡ tsBytes；full.cjs 串流 transmux）
+
+| 輸入 | Video duration | Audio | 判定 |
+|---|---|---|---|
+| raw（=用戶 #15 檔案，位元組數精確相符） | **143,182s（46×!）** | 3,112.6s ✓ | ❌ DTS plateau 1,145,328 |
+| shifted（v1.1.14 模擬） | 146,292s（47×） | 3,112.6s ✓ | ❌ |
+| **rebase** | **3,112.325s ≡ audio** | 3,112.574s ✓ | ✅ 24.1fps、frames@10/1500/3000s、RC=0 |
+
+- Packets 全在：**74,999 video 幀**（3,112s×24fps≈74,695 ✓）／145,899 audio — **資料完好、時序炸裂**
+- **pts-scan 連續性地圖**：**654/778 段 mismatch**（=seg 124 之後全部）— DISC@124：**−499.93s**（≈window A 的 Σ EXTINF — 編碼器在切點重啟、PTS re-base 回原點）、DISC@128：−16.47s、然後 503/508/774 各有
+- **kantv＝多源拼接 rip**：每個 DISC window 各自 re-base PTS；**mux.js Transmuxer 零 discontinuity 處理** → backward tfdt → video 時序炸裂 → 播放器對齊健康的音軌、video 幀全落在錯時戳 → 「沒影像」
+- **6 段 spike 為什麼全綠**：六段全在第一條內部 DISC（seg 124）之前
+- 殘餘 304 個 `dts X >= X` 等值 warning＝0.4% B-frame 同值 DTS（播放器原生處理；ffmpeg null muxer 比較嚴）— 非壞軌
+
+### v1.1.16 — per-segment REBASE
+
+- `off_k = expected_k − firstPesPts_k`、`expected_k = pts_0 + Σ EXTINF[0..k-1]`、seg0 錨點
+- 連續 window → off≈0（不雙移）；DISC re-base → 推回播放清單時序
+- **收編舊兩種策略**：cumulative shift（reset 型）與連續性門（連續型）都是 rebase 的特例
+- downloadHls blob 路徑 rebase 迴圈＋新 `hls-rebase {segments, rebased, anchorS}` diag；applyTsShift（FSA 死路）同步
+- 驗證：`rebased=654`（≡地圖）→ **3,112.325s** ✅；抽幀 t=10/1500/3000s → 乾淨 濟州 海岸場景（vision 確認）
+
+### 實機測試（diag #16）
+
+kantv 重下：`hls-rebase {segments:778, rebased:654}` → `hls-remux {mp4Bytes:~659MB}` → **影像＋聲音俱在**（時長 ≈52 分鐘）
