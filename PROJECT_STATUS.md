@@ -1054,3 +1054,104 @@ kantv 重下：`hls-rebase {segments:778, rebased:654}` → `hls-remux {mp4Bytes
 - **full_stbl.mp4 658,161,673（X2′ 驗證產物）**／full_rebase2.mp4 659,136,052／kall/ 778 段 683,683,620
 - stblfill.py（294 行）／debug_trun.py／ctrl_frag.mp4／ctrl.mp4／boxwalk.js／full.cjs／pts-scan.cjs
 - /tmp：vlc_mp4.c（VLC 3.0.x demuxer 5,239 行）／mov.c（ffmpeg demuxer）／vlc1-13.log
+
+---
+
+## 之十八 — 修復任務規格・Task 1 程式碼盤點（2026-12-16）
+
+### 規格與 diag #19 總覽
+- **diag #19**（06:36:06Z／32 條）：YT 七連 107,953,636 → id 1396 ✅／kantv 第四趟 rebase {778,654,1.483} → remux {683,683,620 → 659,136,052, 5618ms} → id 1397（第六重）／⭐**X 現形**：06:33:46 x.com/home `mse-track-kind {moof:true, video:false, audio:true, bytes:101102}` ＋ ids 1392-1395 四連 complete（click 行已不在 log 內）
+- **規格五 Task**：T1 盤點（不改）／T2 KanTV 修復（8 項）／T3 X 修復（9 項）／T4 輸出驗證器（8 項）／T5 回歸（三站）
+- **八條工作規則**：一次一 Task・T1 只盤點・不憑 log 猜・改前根因＋範圍・保留 originals・每階段測試・**complete≠影音完整**・legality
+- ⭐ 與之十七對映：T2 根因已定讞（根因三＋X2′ 658,161,673 雙播放器全綠）／T4＝七項 Gate 產品化／rule #7＝vlc11（headless vout 假死）與 ffprobe（trex 假炸）教訓成文
+
+### M1. HLS Playlist Parser（content.js）
+- `parseAttrs` @1203／`parseM3U8` @1211-1240 — 線掃描 → `{isMaster, variants[{attrs,uri}], segments[{uri,duration,key}], inits[], key, mediaSeq}`；STREAM-INF→variants（下一行 URI）／MEDIA-SEQUENCE／KEY（AES-128、NONE 重置）／**MAP→inits[]**／EXTINF+uri→segments
+- `loadHls` @1266-1277：master→`bestVariantIndex` @1279（BANDWIDTH 最大）→variant 重抓＋重解析；`variantLabel` @1257／qualOpts @2940（UI）
+- 相關：`guessKind` @217（URL→kind）／`mediaTitle` @237（標題 — ⭐T3③ 無障礙字串錨點）
+- ⭐ 缺口：① **`#EXT-X-MEDIA` 未解析** — master 的 AUDIO= 獨立音訊清單全數遺失（X.com 雙軌配對）② inits[] 無段關聯（`downloadHls` @1423 全塞最前）③ 無 TYPE= 判別 ④ 無 fMP4 track 資訊
+
+### M2. HLS Segment Downloader（content.js）
+- `downloadHls` @1411-1565 雙分支：**FSA writer**（sequential @1468-1484、ISOLATED world 死路 — showSaveFilePicker falsy）／**mapPool(4)** 並行 @1486-1495＋有序 rebase
+- `fetchBytes` @1251／`fetchUrl` @980／`aesDecrypt` @1242（WebCrypto AES-128-CBC）／`getKey` @1426（keyCache）／`mapPool` @1567（併發 4）
+- 時間軸：`firstPesPts` @1313／`shiftTsTimestamps` @1332／`applyTsShift` @1454（FSA 分支）／blob 分支 **per-segment REBASE** @1507-1524（v1.1.16：expected_k = pts_0 + Σ EXTINF）
+- 段類型：只看第一段附檔名（.ts/.m4s）@1417-1418
+- ⭐ 缺口：① 無 PMT/PID 解析（串流辨識全權交給 mux.js）② 無片段連續性驗證（CC/PUSI — v1.1.15 gate 被 rebase 取代）③ fMP4＝init＋段純二進位拼接（無軌辨識）
+
+### M3. HLS Remuxer（content.js @1536-1557）
+- mux.js `Transmuxer`（vendor/mux.min.js 7.1.1）：push×n → flush → on("data") 收 initSegment（僅首）＋data → Blob(video/mp4)；失敗 fallback→.ts 拼接 @1558-1564
+- ⭐⭐⭐ **根因三落點**（之十七）：mux.js 輸出＝flat moof（moof_a 裝整條音軌 145,899 samples）＋mvex → VLC ProbeFragments→DemuxFrag→es flood→deadlock→只有聲音
+- 修法落點：**remux 後 X2′ patch**（路 B：trun 解析→stbl 回填→minf 保留→拔 mvex/moof→拷 mdat、~200 行 JS）或交錯化（路 A：muxIntoSingle 化）
+- ⭐ 缺口：① 成功準則＝`initDone && chunks.length>1` — **零軌/時長驗證** ② 無 mp4 後處理步驟
+
+### M4. MSE Capture（main-hook.js MAIN＋content.js ISOLATED）
+- main-hook @9-112：`SourceBuffer.prototype.appendBuffer` patch（install @38 立即＋30ms×5s 重試）→ per-SB `entryFor` {chunks,total,seen,dup,mime} — fingerprint 去重（長度＋頭尾／中三點 hash＋sameBytes）— CAP=1GB — `vdl:mse-get`→`vdl:mse-data` {buffers（merged、transfer）, mimes, forensics（head 16B＋ftyp/moov）, stats}
+- content：`requestMse` @1605-1638（id 匹配＋2500ms timeout＋diag #6 邊界 wrap）／`collectFullMse` @1640-1656／`downloadMse` @2307-2374
+- downloadMse：collect→stats null→ensure-mse 重試→**tracks＝有 bytes 的 buffers**（@2325）→≥2：全 WebM→webmMux／==2→muxIntoSingle／**≠2→per-track saveBlob**（@2356-2368）
+- ⭐ 缺口（T3）：① hook install 前的 appends 會漏（X autoplay 時序未驗）② sb.mimeType 僅 entryFor 讀一次（空→"?"問題）③ tracks≠2→分檔（⭐X 四 ids 1392-1395 候選解釋）④ **diag #19 X 序列不完整**（缺 mse-download-start／collect-done／forensics／result／download-click；僅 1 條 trackKind 行）→ T3 需受控重現
+
+### M5. MP4 Muxer（content.js）
+- `trackKind` @1712-1742：WebM head（1A 45 DF A3）→webmCodecKind；**無 moov→ftypBrands regex**（avc1|avc3|hev1|hvc1|vp09|vp9|av01→video、否則 null）；**有 moov→前 200KB latin1 fourcc 掃描**（video：avc1/avc3/hev1/hvc1/vp09/vp9/av01；audio：mp4a/opus/ac-3/ec-3；v1.1.11 無 \b）
+- ⭐⭐⭐ **X.com 解碼**：`{moof:true, video:false, audio:true, 101102}`＝捕到的 buffer moov fourcc 掃描只見 mp4a → **只有音軌**（init＋fragments 全音訊）— video SB 零 bytes 或缺席
+- `findBox` @1658-1690（box 樹 chain walk＋unanchored fallback；size 0/1 大 box）／`ftypBrands` @1691／`webmCodecKind` @1701
+- `muxIntoSingle` @1743-2028：kind 辨識（trackKind＋hints fallback @1756-1763）→vIdx/aIdx（缺→`mse-mux-null why:kind`）→moov/trak 抽取（trakOf @1773）→**combined moov＝單 moov 雙 trak**（@1752-1754）→headerBytes @1802→rewriteFragRun @1861（track id 改寫）→fixChunkOffsets @1907→tkhdIdPos @1938→**rebuildMvex @1969（trex 克隆；@1961 註解引用 mov.c:5278）**→moof 順序交錯
+- `webmMux` @2253-2306（webmParse @2084／webmPatchTe @2194／webmRewriteBlocks @2220）
+- ⭐ 缺口：① trackKind 只看**首個 moov** ② mux 輸出未驗證 ③ 交錯依賴 source fragment 順序
+
+### M6. Background Download（background.js 296 行）
+- `onMessage` @125-239：vdl:diag @128→diagAdd／diag-get @135／diag-reset @140／ensure-mse @147→ensureMainHook @268／get-state @153／set-state @158／**vdl:download-url @168-189→chrome.downloads.download @175**（sanitizeFilename @23）／vdl:hls-download @191（⭐heartbeat sink — 註解自認 content merge）／vdl:fetch-url @211／vdl:fetch-range @224（fetchRangeAsBase64 @62 — YT SW range replay）
+- diag ring：diagLoad @98／diagAdd @107（DIAG_MAX=300）／redactUrlText @113（data: redaction＋query param redaction）
+- content 端：`saveBlob` @1594-1603（anchor click＋30s revoke）／sendBg @169
+- ⭐ 缺口：① download-url 只收 data: URL（64MiB cap → BIG=45MB 分流）② 無完成狀態回 content
+
+### M7. 下載完成狀態判斷（background.js＋content.js）
+- background `chrome.downloads.onChanged` @241-249：complete/interrupted/error→**diagAdd "bg-download-changed" 僅此 — ⭐⭐⭐ 零消費者**
+- content 成功判斷＝`startDownload` @2515-2789 五分支各自 save＋toast：
+  - **segGroup** @2562-2578：`downloadSegmentsFull` @2377-2421（數字編號補抓、連 3 失敗＝片尾、上限 5000；無數字→已捕順序）→segments-saved→saveBlob
+  - **blob** @2580-2598：downloadMse（內部 save）
+  - **hls** @2604-2640：downloadHls→**hls-saved @2631（bytes>0＝成功）**→saveBlob；format=m3u8→存清單 @2605
+  - **ytStream** @2643-2776：fetchYtStreamBytes→VID＋AUD companion mux @2683-2703（isWebmB EBML 辨識；mux 失敗→video-only）→**>45MB：FSA picker @2719／anchor @2732（yt-stream-anchor-saved）**；≤45MB：data URL→vdl:download-url @2743（bg-download-ok @181）／失敗→blob self-heal fallback @2758-2767
+  - **direct** @2778-2788：vdl:download-url 直連
+- via-HLS route @2537-2558：任何卡→findHlsItem→_routeAc ticket→hls._btn.click() 重入（v1.1.12）
+- ⭐⭐⭐ **T4 驗證器落點＝各分支 save 前**（saveBlob／chrome.downloads.download 之前）— 現況「mux 輸出 bytes>0＝成功」零影音驗證；building blocks 現成（findBox／trackKind）→ `verifyMp4(bytes)` ~100 行
+
+### Call Graph
+
+```
+[UI] wireCard @2999（btn→maybeLoadVariants @3069→startDownload）／render @2890／init @3162（MutationObserver 1.5s＋poll 4s＋postMsg vdl:net-url）
+[main-hook MAIN]
+  SB.appendBuffer patch @38 ─去重擷取─▶ __VDL_MSE__{map,order}
+  net hook @122（videoplayback 全 URL）／cfg hook @230
+  vdl:mse-get ─▶ vdl:mse-data{buffers,mimes,forensics,stats}
+[content ISOLATED]
+  scanNetwork @329 ← vdl:net-url：googlevideo→addYtStreamUrl @818／else→addCapturedUrl @929
+  startDownload @2515
+    ├─ via-HLS @2537（findHlsItem @2508＋_routeAc 重入）
+    ├─ segGroup ─▶ downloadSegmentsFull @2377 ─▶ saveBlob
+    ├─ blob ──▶ downloadMse @2307 ─▶ collectFullMse @1640 ─▶ requestMse @1605 ─postMsg─▶ main-hook
+    │                      └─ trackKind @1712 → muxIntoSingle @1743／webmMux @2253／per-track saveBlob
+    ├─ hls ────▶ downloadHls @1411
+    │             ├─ loadHls @1266 ─▶ parseM3U8 @1211
+    │             ├─ mapPool(4) fetchBytes＋aesDecrypt
+    │             ├─ per-segment REBASE @1507
+    │             ├─ mux.js Transmuxer @1536 ⭐根因三落點（X2′ patch 落點）
+    │             └─ hls-saved @2631 ⭐bytes>0＝成功 → saveBlob
+    └─ ytStream ─▶ fetchYtStreamBytes @1126（SW range：ytProbe @1085／ytChunk @1108）
+                 └─ VID＋AUD mux @2683 → >45MB anchor／≤45MB data URL → bg download-url @168
+[background SW]
+  chrome.downloads.download @175／fetch-range @224／diag ring @107（300）
+  onChanged @241 ─▶ diagAdd 僅此 ⭐零消費者
+```
+
+### T2-T5 對映（缺口→落點）
+- **T2-1** master/media 辨識 ✓ loadHls／**T2-2** 影音獨立清單 ✗（M1① #EXT-X-MEDIA）／**T2-3** TS vs fMP4 半（M2 首段附檔名）／**T2-4** video PID/軌驗證 ✗（M2①→T4）／**T2-5** 時間戳連續 ✓ rebase／**T2-6** 影音分離 ✗（M1①＋M3 配對）／**T2-7** remux 前驗證 ✗（T4 前置）／**T2-8** 非 audio-only 成功 ✗（M7→T4 gate）
+- **T3-1..9** X：hook 時序／MIME／init 保存／frag 收集／動態 trackid／box 處理／數量＋時間戳驗證／防 audio-only／不支援回報 — 落點 M4＋M5＋M1①
+- **T4** 驗證器：verifyMp4 ~100 行（mvhd dur>0／trak hdlr vide＋soun／tkhd w,h>0／stsd fourcc 有效／影音時間軸）— 落點＝M7 各分支 save 前
+- **T5** 回歸：離線 harness（full.cjs／stblfill／Gate ①-⑦）＋Keison 實機三站
+
+### 盤點結論
+1. 七模組呼叫鏈完整、無孤兒；`vdl:hls-download` @191＝heartbeat sink（dead）
+2. **T4 為關鍵路徑** — T2-7／T2-8／T3-8 全依賴驗證器；building blocks 現成
+3. **T2 根因已定讞**（之十七）— 修法＝M3 remux 後 X2′ patch（B）或交錯（A）
+4. **T3 證據不完整** — diag #19 X 序列僅 1 條 trackKind 行＋4 個未解釋 ids；需受控重現
+5. 建議順序：**T1✓→T2（X2′ port）→T4（驗證器）→T3（X）→T5（回歸）** — T2 唯一根因鏈完整＋離線全證；T4 接著做可直接拿 T2 當首個驗收對象；T3 最需調查放後
