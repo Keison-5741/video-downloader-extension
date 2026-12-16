@@ -925,3 +925,29 @@ kantv 重下：expect `hls-remux {segments:778, mp4Bytes:~659 MB}` → `.mp4` �
 ### 實機測試（diag #16）
 
 kantv 重下：`hls-rebase {segments:778, rebased:654}` → `hls-remux {mp4Bytes:~659MB}` → **影像＋聲音俱在**（時長 ≈52 分鐘）
+
+## 第三輪半之十五（2026-12-16）：diag #16 — v1.1.16 production 首航 ✅ ＋ 兩個 diag 可讀性修正（v1.1.17）
+
+### diag #16（44 條、kantv 頁）— rebase production 驗收
+
+- `hls-rebase {segments:778, rebased:654, anchorS:1.483}` — **rebased ≡ 離線地圖 654、anchorS ≡ seg₀ PTS 1.483s**
+- `hls-remux {778, 683,683,620, 659,136,052, ms:3414}` — **mp4Bytes ≡ full_rebase.mp4 byte-identical** → production＝離線驗證環境，三重確認
+- id 1369 complete；YT 鏈第四連過（299＋140 → 107,953,636 → id 1368）＋ blob WebM 測試（緩衝 15.28s → 17.49MB → id 1367）
+
+### 使用者兩個優化點 → 都是 diag 可讀性問題，不是行為問題
+
+**① items 行仍列三張卡（blob｜SEGx28｜HLS）**
+- UI 其實已 hide：`isHiddenCard` @2856 三規則（blob 遇 ytStream/HLS 藏；SEG 遇 HLS/VID 藏）＋ render @2897 `filter(!isHiddenCard)` → kantv 頁實際只顯示 1 張 HLS 卡
+- **diag items 行 @148 沒 filter** — `items.map(...)` 全列（hidden≠removed 設計）→ 使用者把 diag 行讀成 UI 狀態
+- 修法：每項加 `hidden` 標記＋行尾 `(1/3 shown)`
+
+**② yt-stream-downloaded 看起來像第二次下載**
+- Code 真相 @2667：VID stream bytes 進記憶體後、companion mux 前 — 純標記線，非存檔
+- 實際存檔 log 必為其一：`>45MB → yt-stream-anchor-saved`／`≤45MB → yt-stream-bg-result`（@2712-2743）
+- id 證據：1367（blob 測試）／1368（VID muxed）／1369（kantv）— **一點一檔**
+- 資訊完全重疊（`yt-stream-fetched` 早 2ms＋anchor-saved 有 file/ext）→ **刪線**
+
+### v1.1.17
+- diag items 行：hidden 標記＋(N/M shown)
+- 刪 `yt-stream-downloaded` 冗餘線
+- manifest 1.1.17

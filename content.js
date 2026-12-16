@@ -145,7 +145,11 @@
       "exported: " + new Date().toISOString(),
       "page: " + location.href.split(/[?#]/)[0],
       "userAgent: " + navigator.userAgent,
-      "items: " + items.map((i) => [i.tag || i.kind || "?", i.ytStream ? "YT" : "", i.segGroup ? "SEGx" + (i.segCount || 0) : "", i.title].filter(Boolean).join(" ")).join(" | ")
+      // v1.1.17: mark hidden cards + shown count — this line used to list
+      // hidden ones bare (diag #16: user read 3 kantv cards; the UI actually
+      // showed 1 — isHiddenCard filters render only, not diagText).
+      "items: " + items.map((i) => [i.tag || i.kind || "?", i.ytStream ? "YT" : "", i.segGroup ? "SEGx" + (i.segCount || 0) : "", isHiddenCard(i) ? "hidden" : "", i.title].filter(Boolean).join(" ")).join(" | ") +
+      " (" + items.filter((i) => !isHiddenCard(i)).length + "/" + items.length + " shown)"
     ].join("\n");
   }
   function exportDiag(copyOnly) {
@@ -2664,7 +2668,10 @@
           throw new Error("回應太小（" + b.length + " bytes，可能已過期）: " + sample.replace(/[^\x20-\x7e]/g, "·"));
         }
         const file = buildFilename(item, ext);
-        diag("yt-stream-downloaded", { bytes: b.length, via: r.via, ext, file });
+        // v1.1.17: dropped the "yt-stream-downloaded" marker line — it sits
+        // pre-companion-mux and read like a second (video-only) save in
+        // diag #16. Real saves always log: >45MB → yt-stream-anchor-saved,
+        // ≤45MB → yt-stream-bg-result; bytes/via duplicate yt-stream-fetched.
         setProgress(item, 100, "下載中 100%");
         // v1.1.11: the VID card IS the download. Diag #10: its 105 MB itag
         // 299 mp4 saved perfectly — video-only, "no sound" — because 299
