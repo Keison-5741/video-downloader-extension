@@ -1,10 +1,12 @@
-# Video Downloader
+# Video Downloader Extension
+
+> **Chrome 瀏覽器擴充功能（Manifest V3）**・A Chrome Browser Extension (Manifest V3)
 
 [繁體中文](#繁體中文) | [English](#english)
 
 檢查頁面正在使用的影片與音訊串流（本地檔案、HLS、MP4/WebM 直連、YouTube 完整下載、MSE 直播串流），點一次即可下載完整檔案。可在下載選單改名、複製下載連結，或選擇每次下載先詢問儲存位置。
 
-Check what the page is playing and download it in one click so you can watch it anytime, even offline. Supports local files, HLS streams, direct MP4/WebM links, complete YouTube downloads, and MSE streams. Rename downloads, copy links, or choose to be asked where to save each file.
+A Chrome extension that checks what the page is playing and downloads it in one click so you can watch it anytime, even offline. Supports local files, HLS streams, direct MP4/WebM links, complete YouTube downloads, and MSE streams. Rename downloads, copy links, or choose to be asked where to save each file.
 
 > **注意 / Note:** 本工具僅供個人使用。請勿下載你不具權限的受版權保護內容。/ For personal use only. Please don't download copyrighted material you don't have rights to.
 
