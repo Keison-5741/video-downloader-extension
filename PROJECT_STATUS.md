@@ -14,7 +14,7 @@
 ## 本次關鍵發現（決定架構）
 對 2026-12 的 YouTube 實測逆向了 player 機制，結論如下：
 1. **MSE 攔截單靠目前緩衝內容只抓得到「已緩衝窗口」**：YouTube 的 SourceBuffer 會隨時移除舊片段（滑動窗口），所以只讀已累積 chunk 永遠不完整 → 舊版下出 133KB 的根因。現在改為主動把影片整段播放完，讓每個片段至少被 `appendBuffer` 過一次，再以去重累積成完整檔。
-2. **簽名已改為 HMAC 計算**（player.js 內 `b.encrypt(m)` / `hmac` / `signatureTimestamp`），**不再是舊的 base64 字串擾動**。ytdl-core 4.11.5 的 markers（`a.set("alr","yes");c&&(c=`）在当前 player.js **已匹配不到** → 「解 signatureCipher」这条路断了。
+2. **簽名已改為 HMAC 計算**（player.js 內 `b.encrypt(m)` / `hmac` / `signatureTimestamp`），**不再是舊的 base64 字串擾動**。ytdl-core 4.11.5 的 markers（`a.set("alr","yes");c&&(c=`）在當前 player.js **已匹配不到** → 「解 signatureCipher」這條路斷了。
 3. **高畫質（1080p+）走 S-ABR / Umpire 協議**（`streamingData.serverAbrStreamingUrl`，`content-type: application/vnd.yt-ump`）：
    - 需要 `Referer: https://www.youtube.com/` 回傳 200（無 Referer 會 403）。
    - 回應是「巢狀 base64 包 protobuf」的 control message（96 bytes），**不是影片本體**；實際 format 資料另有後續步驟，屬私有二進位協議，盲做風險極高。
@@ -33,7 +33,7 @@
 - ✅ 抓取真實 YouTube watch 頁（dQw4w9WgXcQ），`readYtPlayerResponse` 邏輯正確解析出 title、formats(1)+adaptive(26)、progressive itag18 含 signatureCipher。
 - ✅ 取得 player.js（`/s/player/.../base.js`，~3MB）；**確認 ytdl-core markers 已失效**（`decipher marker present: false`）。
 - ✅ S-ABR endpoint：無 Referer=403；加 `Referer` 回 200 + 96-byte Umpire manifest（解出巢狀 base64→protobuf，內含 videoId+40-byte token）。
-- ⚠️ **未能在本環境完整下出可播放檔**：此環境無 Chrome、拿不到「頁面實際发出的 format chunk 簽名網址」來驗證 Range 分塊抓取（`vdl:fetch-range`）的完整檔案。此步**需 Keison-5741 在 Chrome 實測 30 秒確認**（見下）。
+- ⚠️ **未能在本環境完整下出可播放檔**：此環境無 Chrome、拿不到「頁面實際發出的 format chunk 簽名網址」來驗證 Range 分塊抓取（`vdl:fetch-range`）的完整檔案。此步**需 Keison-5741 在 Chrome 實測 30 秒確認**（見下）。
 
 ## 已完成內容（專案 `/data/projects/video_downloader/`，GitHub：`Keison-5741/video_downloader`）
 - `manifest.json`：MV3，`downloads/storage/activeTab/tabs/scripting` + `<all_urls>`；content scripts：`main-hook.js`(MAIN world, document_start) + `content.js`(document_idle)，皆 `all_frames`；並宣告 `web_accessible_resources: ["main-hook.js"]` 讓 `mse-inject.js` 注入在嚴格 CSP 下也能載入。
@@ -170,8 +170,8 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
 
 對 `dQw4w9WgXcQ` 的真實簽名 URL 做完整 range/CORS 行為矩陣（7 組合 + preflight + EOF + 組檔）：
 
-1. **卡點②「Failed to fetch」的真因是 CORS，不是簽名**：未簽名/過期 URL 被 googlevideo 拒為 **403，而 403 回應沒有 ACAO 標頭** → 瀏覽器只報 `Failed to fetch`。旧程式碼把 `range=` 去掉當 base URL 再擷，簽名就死了。
-2. **`range` 不在 sparams 內** → 對已簽名 URL 任意覆蓋 range 不會破壞簽名（query 與 header 两种写法都實測位元組一致）。
+1. **卡點②「Failed to fetch」的真因是 CORS，不是簽名**：未簽名/過期 URL 被 googlevideo 拒為 **403，而 403 回應沒有 ACAO 標頭** → 瀏覽器只報 `Failed to fetch`。舊程式碼把 `range=` 去掉當 base URL 再擷，簽名就死了。
+2. **`range` 不在 sparams 內** → 對已簽名 URL 任意覆蓋 range 不會破壞簽名（query 與 header 兩種寫法都實測位元組一致）。
 3. **OPTIONS preflight**：`Access-Control-Allow-Headers` 含 `Range`（**不含 Referer** — Referer 非必填）；但 `Access-Control-Expose-Headers` **不含 `Content-Range`** → 頁面 context 的跨源 fetch 讀不到 total。
 4. **EOF 行為**：query `range=` 起點 ≥ total → **HTTP 400**；Range header → **416**（`bytes */TOTAL`）。query range 回 200 + 精確 slice。
 5. **innertube 側門**：`/youtubei/v1/player` 用頁面 INNERTUBE_CONTEXT（WEB/MWEB/clean/+client headers）一律 `UNPLAYABLE: "The page needs to be reloaded."`；ANDROID/IOS 直接 400 →  dependence on session cookies，只能當 best-effort 後備。
@@ -187,7 +187,7 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
 - **`addYtStreamUrl()` → pool 版**：`ytStreamSeen` 改 full-URL Map；卡片帶 `pool[]` + `itag`；`ytSeedScore()` 排序（signed +6、range 從 0 起 +3、sq 空 +1）。
 - **`fetchYtStreamBytes(item, signal, onProgress)` → 策略梯子**：seed pool × 3 策略（`sw` Range header / `page` Range header / `page` query-range）。4MB chunks、3 並行、magic-byte 驗證（ftyp/moov/webm/TS/OggS，擋掉「133KB 小檔案」類假成功）、total 未知時 **400-walk** 結尾、AbortController 全程支援。實測兩策略組出 **byte-identical** 的 11,829,048B。
 - **`refreshYtMeta()` async 化**：per-video cache（不再每 4s 掃 script）；sig-solve 路 15s 重試保留；`findCipherFormat`/`trySolveSignatureCipher` 抽離。
-- **效能**：`render()` 加簽名比對（內容沒變不重建 innerHTML — 修掉每 4s 重建导致選單關閉/進度列閃爍）；MutationObserver 1.5s 節流（leading+trailing）；player.js（~3MB）快取；`fetchRangeDirect` 改 `credentials:"omit"`（googlevideo 不吃 cookie，PII 衛生）+ 416 抓 total。
+- **效能**：`render()` 加簽名比對（內容沒變不重建 innerHTML — 修掉每 4s 重建導致選單關閉/進度列閃爍）；MutationObserver 1.5s 節流（leading+trailing）；player.js（~3MB）快取；`fetchRangeDirect` 改 `credentials:"omit"`（googlevideo 不吃 cookie，PII 衛生）+ 416 抓 total。
 - **>200MB 檔案**改走 `showSaveFilePicker` 寫盤（避開巨型 base64 message），失敗回退 data URL。
 
 ### background.js
@@ -215,9 +215,9 @@ Reverse-engineering the December 2026 YouTube player led to these conclusions:
 
 ## 已考慮但未做（記錄）
 
-- **VID+AUD mux 成單檔**：目前兩卡各下一檔（itag 18 單檔路徑存在時优先）。
+- **VID+AUD mux 成單檔**：目前兩卡各下一檔（itag 18 單檔路徑存在時優先）。
 - **>200MB picker 路徑**：showSaveFilePicker 在 fetch 完成後呼叫，transient activation 可能已失效 → best-effort，失敗回退 data URL。
-- **innertube ANDROID/IOS client 組合**：離實測 400，未深挖完整 client 引數；页面內 same-origin + cookie 的版本理論上更穩，留待實機 diag 驗證。
+- **innertube ANDROID/IOS client 組合**：離實測 400，未深挖完整 client 引數；頁面內 same-origin + cookie 的版本理論上更穩，留待實機 diag 驗證。
 
 ---
 
@@ -324,7 +324,7 @@ as-is+Range / rebuild+Range / rebuild+query / string-strip+query / ±Referer / m
 
 ### 「為什麼下載拆成 2 個檔」
 
-blob 卡（MSE 被動攔截的滑動視窗碎片，2.8MB/13s）＋ VID 卡（完整串流）是**兩張獨立的卡、各按各的下載**；VID 卡 ladder 全死時又自動 fallback 再下一次 blob → 一次操作最多吐兩個檔。v1.1.2 之後面板只顯示 VID/AUD 卡。已知残余：DASH 片 VID+AUD 兩張卡仍是兩檔 —— 未來 mux（ffmpeg 合成）列為 TODO。
+blob 卡（MSE 被動攔截的滑動視窗碎片，2.8MB/13s）＋ VID 卡（完整串流）是**兩張獨立的卡、各按各的下載**；VID 卡 ladder 全死時又自動 fallback 再下一次 blob → 一次操作最多吐兩個檔。v1.1.2 之後面板只顯示 VID/AUD 卡。已知殘餘：DASH 片 VID+AUD 兩張卡仍是兩檔 —— 未來 mux（ffmpeg 合成）列為 TODO。
 
 ### 實機測試步驟
 
@@ -392,7 +392,7 @@ Reload 外掛 → F5 → 播 10–30 秒 → VID/AUD 卡應直接出現（diag `
 - `yt-plain-urls {src:"page", n:1, itags:"18"}` → harvest **early return + done=true** → **visionos 分支沒執行到**（v1.1.3 把 harvest 放在 visionos 前面）。
 - 那條 itag-18 是 **player session-bound URL** → 三策略全 **403** → fallback MSE（6.07s、2.2MB、71 appends）。
 - `mse-mux-null {why:"kind", kinds:"/"}` — 兩個 buffer 的 trackKind 都回 null，且 **沒有 `mse-track-kind` diag** → 死在 `!moov` 第一道關 → **緩衝裡沒有 init segment**（hook 是 document_start 應該捕到 — 待 forensics 確認）。
-- 只有一筆 bg-download-changed（id 1324）— 第二筆应该在 export 之後。
+- 只有一筆 bg-download-changed（id 1324）— 第二筆應該在 export 之後。
 
 ### HLS manifest 查驗（Node curl）
 
@@ -439,11 +439,11 @@ const isAudio = /au/.test(ms) && !/vi/.test(ms) && itag !== "18";
 3. `pushSeed(vids[1..2], "VID")` → `items.find(tag==="VID")` 找不到 → 種子全丟
 4. items = **[AUD(251), blob]** — 與 diag 100% 吻合；使用者按唯一的卡 → 12MB 音訊＝「只有下載一點點」
 
-舊 `/au/` 启发式只吃過 player-issued URL（itag 18 有 `itag !== "18"` 護衛擋著），visionos 是第一次大量餵進「每條 URL 都 ms=aub」的世界 → 第一次踩爆。
+舊 `/au/` 啟發式只吃過 player-issued URL（itag 18 有 `itag !== "18"` 護衛擋著），visionos 是第一次大量餵進「每條 URL 都 ms=aub」的世界 → 第一次踩爆。
 
 ### Bug #2：16MB diag
 
-`bg-download-ok` 記 `redactUrlText(msg.url)` — 该函式只遮 query 值，**data: URL 沒有 query** → 整條 base64（12MB→16M chars）進 ring＋匯出檔。Discord 收到的文件又被截到 5KB。
+`bg-download-ok` 記 `redactUrlText(msg.url)` — 該函式只遮 query 值，**data: URL 沒有 query** → 整條 base64（12MB→16M chars）進 ring＋匯出檔。Discord 收到的文件又被截到 5KB。
 
 ### Bug #3：附檔名誤標
 
@@ -453,7 +453,7 @@ const isAudio = /au/.test(ms) && !/vi/.test(ms) && itag !== "18";
 
 ### v1.1.5 變更
 
-1. **T1 mime-first tag**：`?mime=` 優先（visionos URL 都有），無 mime 才退 ms/mm 启发式；itag 18 恆 VID；AUD kind 依 mime 分 webm/ogg。
+1. **T1 mime-first tag**：`?mime=` 優先（visionos URL 都有），無 mime 才退 ms/mm 啟發式；itag 18 恆 VID；AUD kind 依 mime 分 webm/ogg。
 2. **T3** 卡物件存 `mime`；data URL mime 改用 `item.mime`（fallback ext 對映）。
 3. **T4** `redactUrlText`：data: → `data:<mime>;base64,…(N chars)`。
 4. **T5** harvest 直接傳 `mimeType`（不靠 query 解析）。
@@ -469,7 +469,7 @@ const isAudio = /au/.test(ms) && !/vi/.test(ms) && itag !== "18";
 
 ---
 
-## 第三輪半之四（2026-12-15）：diag #5 → 混合容器＋findBox 自我击破（v1.1.6）
+## 第三輪半之四（2026-12-15）：diag #5 → 混合容器＋findBox 自我擊破（v1.1.6）
 
 ### diag #5（13:58、12 條、按 blob 卡走 MSE）
 
@@ -494,7 +494,7 @@ curl 真 URL 對照（ytdlp-v.json）：
 
 ### 三個 Bug
 
-1. **findBox 自我击破**：forensics（無腦 pattern、不驗 size）看到 moov✓；findBox 同一 pattern **第一次命中驗證 size 失敗就 `break` 整個迴圈** → 樣本資料裡的假 "moov" 字樣擊殺掃描 → `moov:false`×4。
+1. **findBox 自我擊破**：forensics（無腦 pattern、不驗 size）看到 moov✓；findBox 同一 pattern **第一次命中驗證 size 失敗就 `break` 整個迴圈** → 樣本資料裡的假 "moov" 字樣擊殺掃描 → `moov:false`×4。
 2. **`sb.mimeType` 空**（SABR/managed）→ forensics 首欄 `?`、kindHints 全死。
 3. **trackKind 只認 MP4 box** → EBML 軌必然 null → `kinds:"/"` → mux-null → fallback **兩軌硬編碼 `.mp4`＋`video/mp4`**（WebM 軌也誤標）→ id 1333/1334 → USER_CANCELED×2。
 
@@ -709,7 +709,7 @@ Reload → F5 → 播 10–30 秒：
 - 新 diag `yt-stream-anchor-saved {bytes, file, mime}`；`bg-download-changed` 照常給 id
 - 離線驗證：ladder 模擬 9/9、Blob([105MB u8]) size OK、45MiB base64 邊界 60MiB < 64MiB
 - 已知取捨：>45MB 忽略 saveAs 設定（anchor 靜默存 Downloads）；picker 成功時才有檔案選位
-- Future：>300MB 想零内存双持＝pre-picked FSA handle 串流寫盤（未做）
+- Future：>300MB 想零記憶體雙持＝pre-picked FSA handle 串流寫盤（未做）
 
 ### 實機測試（diag #10）
 
@@ -765,3 +765,88 @@ boxwalk             ftyp1 moov1 moof47 mdat47、moov kids mvhd/mvex(2 trex)/trak
 ### 實機測試（diag #11）
 
 點 VID 卡（299＋companion 140）：expect `yt-stream-companion {bytes:~2.5MB, vWebm:false, aWebm:false}` → `mse-mux-trackid {vid:1,aid:1,nid:2}` → `mse-mux-trex {nid:2,added:32}` → `mse-mux-ok` → `yt-stream-mux-ok {bytes:~108MB}` → `yt-stream-anchor-saved` → Downloads 單檔 **~108MB 有聲**（ffprobe：h264＋aac、683.8 秒）
+
+## 第三輪半之十（2026-12-16）：diag #11 實機驗收 ＋ diag #12 kantv 自我死鎖（v1.1.12）
+
+### diag #11（22 條）— v1.1.11 實機驗收 ✅
+
+- expect 鏈 100%：`yt-stream-companion` → `mse-mux-trackid` → `mse-mux-trex {nid:2,added:32}` → `mse-mux-ok` → `yt-stream-mux-ok {bytes:107953636}` → `yt-stream-anchor-saved` → id 1356 complete
+- **107.95 MB 單檔有聲** — 自 diag #1「為什麼下載都要拆成 2 個檔」以降的連續劇正式收官（v1.1.2 → v1.1.11，十個版本）
+- 表面瑕疵：一條 `kind:"ogg"`（cosmetic — pool 標籤，不影響下載）
+- 本章 originally 被 execute_code consent gate 擋下（`Silence is not consent.` — 不重試、不換工具繞路）；USER 明示「這個你做掉」後才補齊
+
+### diag #12（kantv.app「我們的藍調時光 第07集」，4 條）— 0% 卡死＋取消失效
+
+- USER 原話：「卡在 下載中 完全沒進度 按了取消 只顯示正在取消下載 進度條還是卡在那 沒立刻取消」
+- **根因鏈**（code 回讀＋curl 對照）：
+  1. 點 blob 卡 → via-HLS 路由：建 `ac`、設 `activeAbort`、`hls._btn.click()`
+  2. HLS 卡 handler＝`maybeLoadVariants(it).then(() => startDownload(it))` — ~1.056 s 的 fetch
+  3. 遞回 `startDownload(hls)` → **撞自己的 busy guard**（owner=blob ≠ item=hls）→ `download-blocked-busy` → operation 永遠沒起跑
+  4. `cancelDownload` 的 `abort()` 打在沒 attachment 的 controller＝no-op → 無 `finally()` → 進度條永不回收
+- curl 實證：master `index.m3u8` 200/97 B 單 variant 1080p；media `3000k/hls/mixed.m3u8` 200/42,251 B/**778 段** ≈103 分鐘、無 `#EXT-X-KEY`
+
+### v1.1.12 `c1c8487` — route ticket 三刀
+
+| 刀 | 位置 | 修法 |
+|---|---|---|
+| 1 | busy guard | `reentry = item._routeAc === activeAbort` — 放行路由自己的遞回（不是放寬成多工） |
+| 2 | 路由＋hls 分支 | `hls._routeAc = ac` 一次性票；hls 分支消費（`=== activeAbort || signal.aborted` 判定控制權，否則開新的） |
+| 3 | cancelDownload | route-window force-clear：`_alsoDownloading` 認 origin 卡、partner `!_downloading`（operation 未起跑）才清 UI＋釋放 `activeAbort`；實際在下載時交給 `finally()` idempotent 收尾 |
+
+## 第三輪半之十一（2026-12-16）：diag #13 kantv 整集驗收 ＋ mux.js TS→MP4（v1.1.13）
+
+### diag #13（21 條）— v1.1.12 實機驗收 ✅ ＋ 三項新需求
+
+```
+01:10:28.069 download-via-hls {from:"blob"}
+01:10:28.929 download-click {kind:"hls"}      ← 遞回放行（0.86s＝maybeLoadVariants）
+01:10:29.169 hls-loaded {segments:778}         ← 與 curl 預測完全一致
+     hls-progress ×7（100→700）
+01:11:16.903 hls-blob-ready {778, 683683620}
+01:11:16.904 hls-saved {我們的藍調時光 第07集線上看.ts}
+01:11:21.835 id=1359 complete                  ← 49 秒整集
+```
+
+- **683.7 MB .ts 單檔** ✅ 死鎖結案；兩項 observation：`hls-file-writer` 完全缺席 → `window.showSaveFilePicker` 在 content(ISOLATED) world 為 falsy → blob fallback（`streamed:false`）；id 1358（死鎖輪後 73 s complete）身分未辨
+- USER 三項需求：① 介面只留一個最佳下載卡 ② 下載後直接轉 mp4 ③ toolbar 圖示＋順序重排
+
+### mux.js spike（harness-first，五關全綠）
+
+- `vendor/mux.min.js`＝mux.js **7.1.1**（Apache-2.0、117,877 B）— UMD node 分支要 `global/window`（harness 用 `Module._resolveFilename` shim 補）；瀏覽器 global 分支掛 `globalThis.muxjs`，零依賴
+- 6 段真 kantv segments（9,538,744 B）→ `muxjs.mp4.Transmuxer` push×6 → flush → **9,255,687 B fMP4**
+- 🐛 首跑爆雷：mux.js 7 的 "combined" event 把 `initSegment` 和 `data` 分開帶 — 只收 data → `trun track id unknown, no tfhd was found`（F4 老相親）→ **init 在前、fragment 在後**
+- 五關：25.500 s＝EXTINF 總和（5.17+3.71+4.21+4.08+3.33+5.0）／h264＋aac／`n_samples 2,443,264`、−26.8 dB／packets 612+1193／null-decode RC=0／boxwalk 正常
+- 表面瑕疵：`creation time before 1970` warning（mux.js 寫 creation_time=0）
+
+### v1.1.13 `32d0c6b` — 三項需求落地
+
+1. **卡片 dedup r1**：`makeItem` 同標題 HLS 跳過重複 capture（留第一張＝master — 有品質下拉、`loadHls` 自動解析最佳 variant）；`ytBlobHidden()` → `blobHidden()`（HLS 也蓋過 blob 卡）
+2. **Toolbar**：🕐→↻（history 按鈕的函式本來就是 `rescan()`，圖示終與功能一致）、💥→🗑、🔬→📋；右群順序：清空 log→診斷→圖釘→說明；title 雙語
+3. **TS→MP4**：`downloadHls` blob 路徑把 ts-shift 過的 ordered segments 推進 Transmuxer（init 在前）→ 存 fMP4；新 diag `hls-remux` / `hls-remux-empty` / `hls-remux-fail`；失敗 fallback 回 .ts；manifest isolated entry 在 content.js 前加 `vendor/mux.min.js`
+
+## 第三輪半之十二（2026-12-16）：實機回報「兩張卡還在」→ one-best-card 規則（v1.1.14）
+
+### USER 實機截圖（v1.1.13 重載後）
+
+- **kantv**：還是兩張 — **TS 片段群組(自動補齊) 51:52** ＋ HLS 片單清單。漏網原因：MSE 片段累積時 `addCapturedUrl` 建的是 **segGroup 卡**（`tag:"SEG"`、`segGroup:gk`、`kind:"ts"`）— v1.1.13 的 hiding 只認 `kind==="blob"`，SEG 卡不在範圍
+- **YouTube**：還是兩張 — **AUD ＋ VID**（同片 8:02）。VID 卡存在時 AUD 多餘：companion mux 已在 VID 卡把聲音打包成單檔（diag #11 驗收過）
+- **Toolbar**：左邊 clear-list 🗑 與右邊 clear-log 🗑 同一隻 — 要差異性又不失功能指示
+
+### v1.1.14 — `isHiddenCard(i)` 三規則 ＋ 🧹
+
+```
+AUD 卡   → 有 VID 卡時隱藏（companion mux 已含聲音）
+blob 卡  → 有任一 ytStream/HLS 卡時隱藏
+SEG 群組 → 有 HLS 或 VID 卡時隱藏
+```
+
+- `blobHidden()` → `isHiddenCard(i)`；**隱藏≠移除** — item 留在 `items`（companion 配對、diag export、fallback 下載路徑全都還看得到）
+- `itemsSignature` 的 hide bit → hidden-count（render gate 繼續有效）
+- diag-reset 🗑 → **🧹**（掃 log vs 丟清單 — 輪廓相異、雙語 title 不變）
+- 不受影響：diag items 行 @148、companion wiring、SEG 下載路徑（`segments-full-start`）
+
+### 實機測試（diag #14）
+
+- kantv：只剩 **1 張 HLS 卡** → 點 → `download-click {kind:"hls"}` → `hls-loaded {778}` → `hls-remux {mp4Bytes, ms}` → `hls-saved {….mp4}` → toast「已下載整片 ….mp4」
+- YouTube：只剩 **1 張 VID 卡** → 點 → companion mux 單檔（同 diag #11 鏈）
+- Toolbar：左 ⚙ ↻ 🗑｜右 🧹 📋 📌 ?

@@ -2755,7 +2755,7 @@
       '  <button class="vdl-iconbtn" data-act="history" title="Re-scan page (重新掃描)">&#8635;</button>' +
       '  <button class="vdl-iconbtn" data-act="clear" title="Clear list (清空列表)">&#128465;</button>' +
       '  <span class="vdl-spacer"></span>' +
-      '  <button class="vdl-iconbtn" data-act="diag-reset" title="清除診斷 Log (Clear diagnostics)">&#128465;</button>' +
+      '  <button class="vdl-iconbtn" data-act="diag-reset" title="清除診斷 Log (Clear diagnostics)">&#129529;</button>' +
       '  <button class="vdl-iconbtn" data-act="diag" title="匯出診斷 Log (Export diagnostics)">&#128203;</button>' +
       '  <button class="vdl-iconbtn" data-act="pin" title="Pin/Unpin (釘選)">&#128204;</button>' +
       '  <button class="vdl-iconbtn" data-act="help" title="Help (說明)">&#63;</button>' +
@@ -2795,17 +2795,26 @@
   // unconditional innerHTML rebuild would close open menus and rewire every
   // card continuously.
   let lastRenderSig = "";
-  function blobHidden() {
-    // Signed stream cards / complete HLS playlists supersede the passive
-    // MSE fragment card: showing both invites "why two files?" downloads
-    // (and on HLS pages the blob card is redundant — the whole episode is
-    // in the playlist). The blob item stays in `items` as the fallback.
-    return items.some((i) => i.kind === "blob") &&
-      (items.some((i) => i.ytStream) || items.some((i) => i.kind === "hls"));
+  function isHiddenCard(i) {
+    // v1.1.14: ONE best card per source (field feedback: kantv showed the
+    // SEG group card next to the HLS card; YouTube showed AUD next to VID).
+    // Passive/artifact cards hide whenever a first-class card exists — the
+    // items stay in `items` (companion-mux pairing, diag export and the
+    // fallback download path all still see them):
+    //   - AUD stream card  → hidden when a VID card exists (the VID card's
+    //                        companion mux already bundles the audio)
+    //   - blob (MSE) card  → hidden when any ytStream/HLS card exists
+    //   - SEG group card   → hidden when an HLS or VID card exists
+    const hasYtVid = items.some((j) => j.ytStream && j.tag === "VID");
+    const hasHls = items.some((j) => j.kind === "hls");
+    if (i.ytStream) return i.tag === "AUD" && hasYtVid;
+    if (i.kind === "blob") return items.some((j) => j.ytStream) || hasHls;
+    if (i.segGroup) return hasHls || hasYtVid;
+    return false;
   }
   function itemsSignature() {
     return [
-      open ? 1 : 0, helpVisible ? 1 : 0, premiumDismissed ? 1 : 0, items.length, blobHidden() ? 1 : 0,
+      open ? 1 : 0, helpVisible ? 1 : 0, premiumDismissed ? 1 : 0, items.length, items.reduce((n, j) => n + (isHiddenCard(j) ? 1 : 0), 0),
       items.map((i) => [
         i.id, i.title, i.tag || "", i.kind, i.segCount || 0,
         i._downloading ? 1 : 0, i._progressPct || 0, i.sigSolved ? 1 : 0,
@@ -2827,8 +2836,7 @@
         '  <button class="vdl-x" data-close="premium" title="Dismiss">&#10005;</button>' +
         '</div>';
     }
-    const hideBlob = blobHidden();
-    const shown = hideBlob ? items.filter((i) => i.kind !== "blob") : items;
+    const shown = items.filter((i) => !isHiddenCard(i));
     if (!shown.length) {
       html += '<div class="vdl-empty">No media detected yet.<br>Start playing the video, then use Force detection.</div>';
     }
