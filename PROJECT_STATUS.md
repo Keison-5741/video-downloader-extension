@@ -1200,6 +1200,57 @@ flat-moof fMP4 → progressive MP4（stbl 從 trun 回填、moof/mvex 全剝、m
 - manifest：content_scripts ② 插 x2patch.js（mux.min.js 與 content.js 之間）＋ version **1.1.18**
 - node --check ×2 ＋ json load 全過
 
-### 待驗（Task 5）
+### 驗收（2026-12-16 diag #20 ✅）
 
-ㄚ爺 kantv 實測：只有聲音→有影有聲、3112 s、diag `x2-post {in:659136052, out:658161673}`。
+ㄚ爺 kantv 實測：**有影有聲**、658,161,673 B、id=1400 complete，
+diag `x2-post {in:659136052, out:658161673, ms:973}` 與離線預測逐字元相同。（詳之二十）
+
+---
+
+## 之二十 — diag #20：Task 2 驗收＋X.com 卡片層法證鏈（2026-12-16）
+
+### Kantv 驗收（Task 2 ✅）
+
+diag #20 live 序列（08:46）：hls-loaded 778 段 → progress×7 → rebase {778,654,1.483} →
+**x2-post {tag:remux, in:659,136,052, out:658,161,673, ms:973}** → hls-remux {ts:683,683,620,
+mp4:658,161,673, ms:4976} → hls-saved「我們的藍調時光 第07集線上看.mp4」→ id=1400 complete。
+ㄚ爺實證：**有影有聲**。in/out 與離線預測逐字元相同。Task 5 三站基準之一到位。
+
+### X.com 法證鏈（diag #20 net-capture 爆量 08:48:04-05・25 URL）
+
+X player 真實結構（code×log 互證）：
+- master `pl/*.m3u8`×8＋分離 renditions `pl/avc1/{320x436,720x982,1280x720,2304x1296}`＋
+  `pl/mp4a/{32000,128000}`＋progressive `vid/avc1/*`、`aud/mp4a/*`＋直接段 `aud/.../*.m4s`
+- Task 3 規格點 #2（獨立影音清單）、#6（影音分離來源）正在此
+
+卡片層六 bug（各有 code 錨點）：
+1. **SEG 卡增殖** @917/@951：segmentGroupKey＝目錄前綴；X 每支影片從 N 個目錄抓段
+   （rendition 切換）→ 不同 gk → N 張卡（items 22 張 SEG、截圖六列全同片）
+2. **el＝頁面第一顆 video** @954：`document.querySelector("video")` → 所有 SEG 卡共用同一
+   el → 同縮圖、同 1:12 時長（非該段來源影片）
+3. **標題落空** @237：el 無 title/aria-label → 無 figure/article 標題 →
+   `document.querySelector("h1,h2")` → X 首頁「To view keyboard shortcuts…」
+4. **HLS 標題去重 collapse** @308：v1.1.13 去重以標題為鍵 → X 八張 master 同（破）標題 →
+   收斂成一張 HLS 卡
+5. **SEG 潮擠出 HLS 卡** @311/@964：皆 unshift＋MAX_ITEMS=30 尾端截斷 → 最老的 HLS 卡
+   被挤出（items 30＝SEG22＋blob8・零 HLS）
+6. **uuid 分支偽成功** @2408：段名無數字編號 → 只下已攔截段 → segCount:1 →
+   48,844 B 純音訊存成 .mp4＋toast「已下載整片」— **rule #7 現行犯**
+   （download-click 08:48:43 → segments-saved 48,844 → id=1401 USER_CANCELED）
+
+### 沒縮圖（kantv）
+
+makeItem net-capture 路 el=null → thumb=null（HLS 卡從來沒有縮圖）；X 的 SEG 卡有
+el=vid → captureThumb 有圖；YT 走 captureYtThumb。UI 層小修。
+
+### blob×8 卡
+
+X player 的 MSE capture 路（main-hook SourceBuffer）— diag #19 的 `{moof:true, video:false,
+audio:true, 101,102}` 即此路 → T3 主查對象。
+
+### 對 T3/T4 的影響
+
+- T4 驗證器直接閘住 bug 6（48KB audio-only 不得回報成功）
+- T3 範圍修正：X 主要走 SEG/segGroup 卡層＋HLS master（影音分離 renditions）；
+  MSE blob 路為第二線
+- ㄚ爺三觀察：kantv 有影有聲 ✅（沒縮圖＝UI）、x＝卡片層法證鏈、yt 沒問題 ✅
