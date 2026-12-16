@@ -11,6 +11,11 @@
 // Tiers: fail -> caller blocks the save ("不得標記下載成功"); warn -> save + notice.
 // opts.expectVideo === false -> audio-only deliverable (per-track split / m4a):
 // check 2 becomes "at least one track", 7 skips the A/V comparison.
+//
+// v1.1.23: fMP4 support — YT DASH streams return fragmented MP4 (moof/mdat
+// with mvex).  mux.js preserves the fragment structure, so the output has no
+// stbl/stsz sample tables.  Detect fragmentation and count samples from
+// moof/trun boxes instead of requiring stbl/stsz.
 (function (root) {
   "use strict";
 
@@ -71,6 +76,28 @@
     }
     var mk = kids(moovK.o + 8, moovK.o + moovK.s);
     info.moovKids = mk.map(function (k) { return k.t; });
+
+    // ---- fragmentation detection (fMP4: moof/mdat with mvex) ----
+    var hasMvex = !!find(mk, "mvex");
+    var hasMoof = top.some(function (k) { return k.t === "moof"; });
+    var isFragmented = hasMvex || hasMoof;
+    info.fragmented = isFragmented;
+    var fragSamples = 0;
+    if (isFragmented) {
+      top.forEach(function (k) {
+        if (k.t !== "moof") return;
+        var mfk = kids(k.o + 8, k.o + k.s);
+        mfk.forEach(function (tf) {
+          if (tf.t !== "traf") return;
+          var trafs = kids(tf.o + 8, tf.o + tf.s);
+          trafs.forEach(function (tr) {
+            if (tr.t !== "trun" || tr.s < 16) return;
+            fragSamples += u32(tr.o + 12);  // trun sample_count (uint32)
+          });
+        });
+      });
+      info.fragSamples = fragSamples;
+    }
 
     // ---- (5) duration: mvhd first, track mdhd fallback ----
     var mvhdK = find(mk, "mvhd");
@@ -171,7 +198,7 @@
         // (6) audio track valid (if present)
         if (!AUDIO_CODECS[codec]) fail("audio codec unknown: " + (codec || "(none)") + " in trak@" + tk.o);
         if (mts === 0) fail("audio mdhd timescale 0");
-        if (nSamples === 0) fail("audio track has no samples (stsz empty)");
+        if (nSamples === 0 && !isFragmented) fail("audio track has no samples (stsz empty)");
       } else if (htype) {
         warn("unknown handler type: " + htype);
       } else {
@@ -214,8 +241,12 @@
       if (sizeTotal <= 0) fail("samples present but Σsizes = 0");
       else if (sizeTotal > bytes.length) fail("Σsizes " + sizeTotal + " > file size " + bytes.length);
       if (badChunks > 0) fail(badChunks + " stco chunk offset(s) beyond EOF");
-    } else if (find(mk, "mvex")) {
-      warn("stbl empty (fragment-driven file; moov/mvex without sample tables)");
+    } else if (isFragmented) {
+      if (fragSamples > 0) {
+        info.sampleTotal = fragSamples;  // fMP4: samples live in moof/trun
+      } else {
+        warn("stbl empty (fragment-driven file; moov/mvex without sample tables)");
+      }
     } else {
       fail("no samples declared (stsz empty, no mvex)");
     }

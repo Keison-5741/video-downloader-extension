@@ -1329,3 +1329,59 @@ MSE 路）。Kantv 走 downloadHls→remux→x2Post 產出合法 progressive mp4
 - manifest：v1.1.19・content_scripts ② `["vendor/mux.min.js","x2patch.js","verify.js","content.js"]`
 - trap scan：五檔（trap_scan.py 只吃 md/json 附檔名；js/cjs 用同一 TRAP class inline 掃）
 - 待 live：YT／KanTV／X 三站回歸（Task 5 前哨）— X segGroup 應見「驗證未過・未存檔」
+
+---
+
+## 之二十二 — Task 5 YT 回歸：via-ytStream route＋fMP4 verifyGate 放行（v1.1.20→v1.1.23・2026-12-16）
+
+### 根因鏈（七層・法證定讞）
+
+| # | 根因 | 證據 |
+|---|------|------|
+| 1 | Blob 卡走 MSE mux 出 WebM | diag `mse-forensics` magic `1a 45 df a3`（EBML）；`verify-skip why=non-mp4` |
+| 2 | Harvest 挑 DASH 最高畫質而非 progressive itag 18 | `ytPlainUrlFormats` 無 `_prog` 標記・sort 只比 height |
+| 3 | 早退 guard：已有 VID 卡就不 harvest | `items.some(...)` return 讓 pool 永遠只有 VISIONOS DASH |
+| 4 | Route 只認 `kind==="blob"`・VID 卡是 `kind==="ytStream"` | `tryRoute()` 早退跳過 harvest |
+| 5 | `ytSeedOrder` 無 progressive 優先 | pool 內 DASH seed 分數較高搶在前 |
+| 6 | Window IPR itag 18 URL 全滅 HTTP 403 | 四種 header 組合實測全 403・`bui`/`spc` token 綁 session |
+| 7 | verifyGate 擋 fMP4（無 stbl/stsz） | diag `verify tier:"fail" reasons:["audio track has no samples (stsz empty)","stbl empty ..."]` |
+
+### 修法
+
+**content.js（v1.1.20→v1.1.22・七刀）**
+- `ytPlainUrlFormats` ＠591：`_prog` 標記 progressive/adaptive
+- `harvestYtPlainUrls` ＠609：sort 前置 `_prog` 優先
+- `harvestYtStreamForDownload` ＠655：全文重寫 — always-harvest＋merge 進 VID 卡 pool
+- route ＠2700：移除 `if (tryRoute()) return;` 捷徑
+- ytStream 分支 ＠2837：harvest 包 `.then()` 再 fetch
+- `ytSeedOrder` ＠864：`item.url` +10 bonus
+- `fetchYtPlayerResponse` ＠485：`force=true` 時 innertube POST 優先
+
+**verify.js（v1.1.23・四刀・228→258 行）**
+- header：fMP4 支援註解
+- moov 解析後：偵測 `mvex`/`moof` → walked moof/traf/trun 數 sample count
+- 音軌檢查：`nSamples===0 && !isFragmented` 才 fail
+- integrity check：`isFragmented && fragSamples>0` → `info.sampleTotal = fragSamples`（放行）
+
+### 測試（Launch #22・Me at the zoo・jNQXAC9IVRw）
+
+- **Toast**：`已開始下載 Me at the zoo.mp4（0.7 MB，VID＋AUD 合併）`
+- **Verify diag**：`tier:"ok" reasons:[]`
+- **dl/**：742,006 B・`ftyp` magic（`dash` brand）
+- **Box 結構**：`ftyp` + `moov`(mvhd+mvex+2trak) + 5×(`moof`+`mdat`)・1,105 samples
+- **ffprobe**：H.264 320×240 15fps + AAC 44100Hz stereo・video 18.93s / audio 18.06s
+- **node --check**：SYNTAX OK 258 行・test harness "(no fails)" 5/5
+
+### 法證過程
+
+- chrome.log `grep itag` → 21 條 VISIONOS 怪 URL（`expire=4210460167`≈2103・`dur=62078655`≈718天）
+- Python `urllib.request` 直抓 itag 18 URL → 四種 header 全 403・body 空
+- CDP `Runtime.evaluate` `awaitPromise:true` → window IPR ALL FORMATS dump：prog itag 18 `url:"Y"`・14 adaptive 全 `url:"N"`
+- SW target attach → `diagLoad()` → 261 條 diag → 完整根因鏈定讞
+
+### 遗留
+
+- itag 18 progressive URL 仍 403（innertube 回的新 token 也綁 session）→ DASH fallback 接手・不影響結果
+- KanTV/dramasq 縮圖（修法已設計未落碼）
+- X T3 修法待定案
+- `fetchYtStreamBytes` 進度不回報（mapPool 只在全部完成後 call onProgress）

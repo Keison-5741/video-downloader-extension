@@ -487,7 +487,16 @@
     if (!force && ytRespCache.key === k && respHasFormats(ytRespCache.resp)) return ytRespCache.resp;
     const env = await ytEnv();
     let resp = null, via = "none";
-    if (env && env.ipr) { resp = env.ipr; via = "window"; }
+    // v1.1.22: when forced (download-time harvest), prefer the innertube POST
+    // over the window IPR — the SSR window IPR can carry stale bui/spc tokens
+    // that 403 on replay.  No rate-limit for forced calls.
+    if (force && env && env.context && env.apiKey) {
+      try {
+        const it = await innertubePlayer(env, k);
+        if (it && respHasFormats(it)) { resp = it; via = "innertube"; }
+      } catch (e) { diag("yt-innertube-failed", { error: String(e && e.message || e) }); }
+    }
+    if (!resp && env && env.ipr) { resp = env.ipr; via = "window"; }
     if (!respHasFormats(resp)) {
       const list = collectYtPlayerResponses();
       const scanned = list.find((v) => v.videoDetails && respHasFormats(v)) || list.find((v) => v.videoDetails) || list[0] || null;
@@ -593,8 +602,12 @@
     // urlN=0, cipherN=0 — urls only exist at runtime). The LIVE window
     // property can hold the refreshed response WITH plain urls; harvest
     // those directly instead of waiting for net captures.
+    // v1.1.21: mark progressive formats (_prog) so harvest can prefer them
+    // over DASH — a DASH url returns an fMP4 init segment (stbl empty,
+    // samples in moof/mdat) that verifyGate (correctly) rejects.
     const sd = (resp && resp.streamingData) || {};
-    return (sd.formats || []).concat(sd.adaptiveFormats || [])
+    const mark = (arr, p) => { for (let i = 0; i < arr.length; i++) arr[i]._prog = p; return arr; };
+    return mark(sd.formats || [], true).concat(mark(sd.adaptiveFormats || [], false))
       .filter((x) => x.url && String(x.url).indexOf("googlevideo") !== -1
         && String(x.url).indexOf("manifest.googlevideo.com") === -1);
   }
@@ -606,7 +619,7 @@
     if (!plain.length) { diag("yt-harvest", { src, plain: 0, vid: currentYtVideoKey() || "(none)" }); return 0; }
     diag("yt-plain-urls", { src, n: plain.length, itags: plain.slice(0, 12).map((x) => x.itag).join(",") });
     const vids = plain.filter((f) => /^video\//.test(f.mimeType || ""))
-      .sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
+      .sort((a, b) => (b._prog ? 1 : 0) - (a._prog ? 1 : 0) || (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
     const auds = plain.filter((f) => /^audio\//.test(f.mimeType || ""))
       .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
     const pushSeed = (f, tag) => {
@@ -646,6 +659,57 @@
       vidMime: v0 ? (v0.mimeType || "") : "", audMime: a0 ? (a0.mimeType || "") : "",
       fam: v0 ? famOf(v0) : "" });
     return plain.length;
+  }
+
+  // Download-time ytStream harvest (v1.1.20/v1.1.21): when a blob card is
+  // clicked on a YT watch page, force a player-response refresh and harvest
+  // plain URLs so the download can route through fetchYtStreamBytes (MP4)
+  // instead of MSE mux (WebM).  v1.1.21: no early-return guard — ALWAYS
+  // check the window IPR first (itag 18 progressive has a plain url there),
+  // and MERGE into an existing VID card's pool so the progressive URL wins
+  // over a VISIONOS DASH url that would return an fMP4 init segment.
+  async function harvestYtStreamForDownload() {
+    // 1. Force-refresh player response (window relay -> script scan -> innertube)
+    let resp = null;
+    try { resp = await fetchYtPlayerResponse(true); } catch (e) {
+      diag("dl-harvest-resp-failed", { error: String(e.message || e) });
+    }
+    if (resp) {
+      const plain = ytPlainUrlFormats(resp);
+      if (plain.length) {
+        const existing = items.find((i) => i.ytStream && i.tag === "VID");
+        if (existing) {
+          // Merge: front-insert progressive URLs, update card to prefer itag 18
+          const prog = plain.filter((f) => f._prog);
+          const rest = plain.filter((f) => !f._prog);
+          for (const f of prog.concat(rest)) {
+            if (existing.pool.indexOf(f.url) === -1) existing.pool.unshift(f.url);
+          }
+          if (prog.length) {
+            existing.url = prog[0].url;
+            existing.itag = String(prog[0].itag || "");
+            existing.mime = prog[0].mimeType || "";
+            diag("dl-harvest-merge-prog", { itag: prog[0].itag, poolN: existing.pool.length });
+          }
+        } else {
+          harvestYtPlainUrls(resp, "dl-harvest");
+        }
+        return;
+      }
+    }
+    // 2. VISIONOS innertube fallback (full DASH ladder with plain urls) —
+    //    only when the window IPR had no plain urls AND no VID card exists.
+    if (!items.some((i) => i.ytStream && i.tag === "VID" && i.pool && i.pool.length)) {
+      try {
+        const vid = currentYtVideoKey();
+        if (!vid) return;
+        const vd = (ytEnvCache.env && ytEnvCache.env.visitorData) || "";
+        const r = await fetchYtVisionosResponse(vid, vd);
+        if (r && r.urlN > 0) harvestYtPlainUrls(r.resp, "dl-visionos");
+      } catch (e) {
+        diag("dl-harvest-visionos-failed", { error: String(e.message || e) });
+      }
+    }
   }
 
   // VISIONOS innertube player request — yt-dlp's JS-less default client.
@@ -808,7 +872,13 @@
   }
   function ytSeedOrder(item) {
     const pool = (item.pool && item.pool.length ? item.pool : [item.url]).filter(Boolean);
-    return pool.slice().sort((a, b) => ytSeedScore(b) - ytSeedScore(a)).slice(0, 8);
+    // v1.1.22: +10 bonus for the card's primary URL (set to progressive
+    // itag 18 by harvestYtStreamForDownload) so it's tried before DASH seeds.
+    return pool.slice().sort((a, b) => {
+      const sa = ytSeedScore(a) + (a === item.url ? 10 : 0);
+      const sb = ytSeedScore(b) + (b === item.url ? 10 : 0);
+      return sb - sa;
+    }).slice(0, 8);
   }
 
   // Captured from the MAIN-world net hook (or the sig-solver). Keeps a URL
@@ -2550,6 +2620,7 @@
     if (item._mirrorTo) {
       const m = item._mirrorTo;
       m._downloading = false; m._alsoDownloading = false; m._progressPct = 0; m._progressText = "";
+      m._ytRouteTried = false;
       if (m._prog) { m._prog.classList.remove("on"); const mf = m._prog.firstElementChild; if (mf) mf.style.width = "0%"; }
       if (m._progLabel) { m._progLabel.classList.remove("on"); m._progLabel.textContent = ""; }
       if (m._progRow) m._progRow.classList.remove("on");
@@ -2559,6 +2630,7 @@
     item._downloading = false;
     item._progressPct = 0;
     item._progressText = "";
+    item._ytRouteTried = false;
     if (item._btn) item._btn.disabled = false;
     if (item._prog) { item._prog.classList.remove("on"); const f = item._prog.firstElementChild; if (f) f.style.width = "0%"; }
     if (item._progLabel) { item._progLabel.classList.remove("on"); item._progLabel.textContent = ""; }
@@ -2615,6 +2687,42 @@
         else startDownload(hls);
         return;
       }
+    }
+    // YT blob card -> try ytStream route for MP4 output (v1.1.20).
+    // The MSE-mux path outputs WebM (VP9/Opus); the ytStream path fetches
+    // the progressive MP4 directly from googlevideo.  Mirrors the via-HLS
+    // route: harvest (if needed), then re-enter startDownload on the VID
+    // card with a shared AbortController so cancel works from either card.
+    if (item.kind === "blob" && isYouTubeWatchPage() && !item.ytStream && !item._ytRouteTried) {
+      item._ytRouteTried = true;
+      const tryRoute = () => {
+        const ytVid = items.find((i) => i.ytStream && i.tag === "VID" && i.pool && i.pool.length);
+        if (!ytVid) return false;
+        diag("download-via-ytstream", { from: item.kind, itag: ytVid.itag, mime: ytVid.mime || "" });
+        ytVid._mirrorTo = item;
+        item._downloading = true;
+        item._alsoDownloading = true;
+        const ac = new AbortController();
+        item._abort = ac;
+        if (!ytVid._abort) ytVid._abort = ac;
+        activeAbort = ac;
+        setProgress(item, 0, "下載中 0%（YT 串流）");
+        ytVid._routeAc = ac;
+        if (ytVid._btn) ytVid._btn.click();
+        else startDownload(ytVid);
+        return true;
+      };
+      // Always harvest first (v1.1.22: merges progressive URL into an
+      // existing VID card's pool), then route or fall through.
+      setProgress(item, 0, "下載中 0%（解析 YT 串流…）");
+      harvestYtStreamForDownload().then(() => {
+        if (!tryRoute()) {
+          clearProgress(item);
+          item._downloading = false;
+          startDownload(item);  // re-enter; _ytRouteTried=true skips this route
+        }
+      });
+      return;
     }
     const k = item.kind;
     diag("download-click", { kind: k, tag: item.tag || null, ytStream: !!item.ytStream, segGroup: !!item.segGroup, url: redactUrl(item.url || "") });
@@ -2723,17 +2831,25 @@
       // blob — runtime.sendMessage caps messages at 64 MiB (v1.1.10).
       if (item._btn) item._btn.disabled = true;
       item._downloading = true;
-      const ac = new AbortController();
+      // v1.1.20: reuse the controller created by the via-ytStream route when
+      // this card carries its live ticket — cancel from the blob card must
+      // already abort the stream fetch (same pattern as the HLS branch).
+      const routeAcYt = item._routeAc && (item._routeAc === activeAbort || item._routeAc.signal.aborted) ? item._routeAc : null;
+      item._routeAc = null;
+      const ac = routeAcYt || new AbortController();
       item._abort = ac;
       activeAbort = ac;
       setProgress(item, 0, "下載中 0%");
-      fetchYtStreamBytes(item, ac.signal, (doneBytes, totalBytes) => {
+      // v1.1.22: merge progressive URL from window IPR into the pool before
+      // fetching (the rescan-time VISIONOS harvest only adds DASH urls that
+      // return fMP4 init segments; itag 18 progressive is in sd.formats).
+      harvestYtStreamForDownload().then(() => fetchYtStreamBytes(item, ac.signal, (doneBytes, totalBytes) => {
         const mb = (doneBytes / 1048576).toFixed(1);
         const pct = totalBytes ? Math.min(99, Math.round((doneBytes / totalBytes) * 100)) : 0;
         setProgress(item, pct, totalBytes
           ? "下載中 " + pct + "%（" + mb + "/" + (totalBytes / 1048576).toFixed(1) + " MB）"
           : "下載中 " + mb + " MB");
-      }).then(async (r) => {
+      })).then(async (r) => {
         throwIfAborted(ac.signal);
         const b = r.bytes;
         if (!b || !b.length) throw new Error("空回應（可能已過期，重新播放幾秒再試）");
